@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827"><title>ClipVault · Drive + YouTube</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="top"><div class="brand"><div class="brand-icon">↗</div><div><strong>ClipVault</strong><span>TikTok → Drive → YouTube</span></div></div><span class="secure">● Private workspace</span></header>
+    <section class="hero"><div class="eyebrow">CLOUD VIDEO TRANSFER</div><h1>Save videos to Drive.<br><em>Publish to YouTube.</em></h1><p>Paste a public TikTok link. ClipVault processes the transfer in the background and stores the watermarked video in Google Drive, then publishes it publicly to your YouTube channel. You can close this page after submission.</p></section>
+    <section id="loginPanel" class="panel hidden"><h2>Unlock workspace</h2><p>Enter the application password.</p><form id="loginForm"><input id="password" type="password" placeholder="Application password" required><button class="primary" type="submit">Continue</button></form><div id="loginError" class="error"></div></section>
+    <section id="appPanel" class="panel hidden">
+      <div class="section-head"><div><div class="eyebrow">NEW TRANSFER</div><h2>Video URL</h2></div><span class="step">01 / 03</span></div>
+      <form id="downloadForm"><label for="url">TikTok video link</label><div class="url-row"><input id="url" type="url" placeholder="https://www.tiktok.com/@creator/video/..." required><button class="primary" type="submit">Store + Publish <span>↗</span></button></div><small>Public TikTok links only. Private or restricted videos are not supported.</small>
+        <details class="metadata-options" open><summary>YouTube metadata & visibility</summary>
+          <label for="youtubeTitle">Custom title (optional)</label><input id="youtubeTitle" maxlength="100" placeholder="Generated from source title if blank">
+          <label for="youtubeDescription">Custom description (optional)</label><textarea id="youtubeDescription" maxlength="5000" rows="4" placeholder="Generated from source details if blank"></textarea>
+          <label for="youtubeTags">Extra tags (comma-separated, optional)</label><input id="youtubeTags" placeholder="technology, tutorial, engineering">
+          <label for="youtubeVisibility">Visibility</label><select id="youtubeVisibility"><option value="public" selected>Public</option><option value="unlisted">Unlisted</option><option value="private">Private</option></select>
+          <label>Publishing mode</label><input id="publishMode" type="hidden" value="immediate"><div class="mode-switch" role="group" aria-label="YouTube publishing mode"><button class="mode-choice active" type="button" data-mode="immediate" aria-pressed="true">Publish automatically</button><button class="mode-choice" type="button" data-mode="review" aria-pressed="false">Review before publishing</button></div>
+          <small>Review mode stores the finished video in Drive, prepares DeepSeek metadata, and pauses before YouTube publishing.</small>
+        </details></form>
+      <div class="drive-status" id="driveStatus"><div class="drive-mark">G</div><div class="drive-copy"><strong>Google Drive + YouTube</strong><span id="driveText">Checking Google authorization…</span></div><a id="connectDrive" class="connect" href="/auth/google/start">Connect account ↗</a></div>
+      <div id="notice" class="notice hidden"></div>
+      <section class="dashboard" aria-label="Publishing dashboard">
+        <div class="section-head"><div><div class="eyebrow">PUBLISHING CONTROL</div><h2>3-hour upload scheduler</h2></div><span class="scheduler-pill" id="schedulerState">Checking…</span></div>
+        <div class="stats-grid"><div class="stat"><span>Pending uploads</span><strong id="pendingCount">0</strong></div><div class="stat"><span>Next YouTube slot</span><strong id="nextSlot">Available</strong></div><div class="stat"><span>Published videos</span><strong id="publishedCount">0</strong></div></div>
+        <p class="dashboard-note">Videos are processed and stored in Drive immediately. YouTube publishing starts no more than once every three hours. Pending videos publish automatically in submission order.</p>
+      </section>
+      <div class="section-head history-head"><div><div class="eyebrow">VIDEO PERFORMANCE</div><h2>Queue & analytics</h2></div><button id="refresh" class="ghost" type="button">↻ Refresh</button></div>
+      <div id="jobs" class="jobs"><div class="empty">Your transfers will appear here.</div></div>
+    </section>
+    <footer><span>ClipVault · Self-hosted</span><span>Drive storage is verified before public YouTube publishing.</span></footer>
+  </main>
+  <script src="/static/app.js"></script>
+</body></html>

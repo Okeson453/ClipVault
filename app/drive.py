@@ -1,0 +1,154 @@
+import base64
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from cryptography.fernet import Fernet, InvalidToken
+from google.auth.transport.requests import Request
+from google.auth.exceptions import RefreshError
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+from googleapiclient.errors import HttpError
+from .config import CLIENT_SECRET_FILE, TOKEN_FILE, PUBLIC_BASE_URL, GOOGLE_DRIVE_FOLDER_ID, SESSION_SECRET, MAX_UPLOAD_RETRIES, DATA_DIR, YOUTUBE_CHUNK_SIZE
+
+class GoogleReconnectRequired(RuntimeError):
+    """Stored Google authorization must be renewed by the account owner."""
+
+
+SCOPES = ["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]
+LEGACY_TOKEN_FILE = DATA_DIR / "google_token.json"
+
+
+def _cipher():
+    key = base64.urlsafe_b64encode(hashlib.sha256(SESSION_SECRET.encode()).digest())
+    return Fernet(key)
+
+
+def oauth_configured() -> bool:
+    return CLIENT_SECRET_FILE.is_file()
+
+
+def load_credentials():
+    if not TOKEN_FILE.exists() and LEGACY_TOKEN_FILE != TOKEN_FILE and LEGACY_TOKEN_FILE.exists():
+        # One-time migration from the original ClipVault V2 plaintext token file.
+        legacy = Credentials.from_authorized_user_file(str(LEGACY_TOKEN_FILE))
+        save_credentials(legacy)
+        LEGACY_TOKEN_FILE.unlink(missing_ok=True)
+    if not TOKEN_FILE.exists():
+        return None
+    stored = TOKEN_FILE.read_bytes()
+    try:
+        raw = _cipher().decrypt(stored)
+        creds = Credentials.from_authorized_user_info(json.loads(raw))
+    except InvalidToken:
+        # Also support upgrades where GOOGLE_TOKEN_FILE still points to the old
+        # plaintext path. Encrypt in place using an atomic replacement.
+        try:
+            creds = Credentials.from_authorized_user_info(json.loads(stored))
+            save_credentials(creds)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("Stored Google credentials cannot be decrypted. Check SESSION_SECRET and reconnect Drive.") from exc
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Stored Google credentials are invalid. Reconnect Google Drive.") from exc
+    if creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+            save_credentials(creds)
+        except RefreshError as exc:
+            raise GoogleReconnectRequired("Google authorization expired or was revoked. Reconnect Google from ClipVault.") from exc
+    return creds if creds and creds.valid else None
+
+
+def save_credentials(creds):
+    encrypted = _cipher().encrypt(creds.to_json().encode())
+    tmp = TOKEN_FILE.with_suffix(TOKEN_FILE.suffix + ".tmp")
+    tmp.write_bytes(encrypted)
+    os.chmod(tmp, 0o600)
+    tmp.replace(TOKEN_FILE)
+
+
+def create_oauth_flow(redirect_uri: str | None = None):
+    if not oauth_configured():
+        raise RuntimeError(f"Google OAuth client file not found: {CLIENT_SECRET_FILE}")
+    flow = Flow.from_client_secrets_file(str(CLIENT_SECRET_FILE), scopes=SCOPES)
+    flow.redirect_uri = redirect_uri or f"{PUBLIC_BASE_URL}/auth/google/callback"
+    return flow
+
+
+def drive_status():
+    try:
+        creds = load_credentials()
+    except GoogleReconnectRequired:
+        return {"configured": oauth_configured(), "connected": False, "reconnect_required": True, "folder_configured": bool(GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": False, "youtube_analytics_scope": False}
+    youtube_scope = bool(creds and creds.has_scopes(["https://www.googleapis.com/auth/youtube.upload"]))
+    analytics_scope = bool(creds and creds.has_scopes(["https://www.googleapis.com/auth/yt-analytics.readonly"]))
+    return {"configured": oauth_configured(), "connected": bool(creds), "folder_configured": bool(GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": youtube_scope, "youtube_analytics_scope": analytics_scope}
+
+
+def upload_file(path: Path, filename: str, mime_type: str = "video/mp4", job_id: str | None = None) -> dict:
+    creds = load_credentials()
+    if not creds:
+        raise RuntimeError("Google Drive is not connected. Reconnect Drive from the app.")
+    service = build("drive", "v3", credentials=creds, cache_discovery=False)
+    metadata = {"name": filename}
+    if job_id:
+        metadata["appProperties"] = {"clipvaultJobId": job_id}
+    if GOOGLE_DRIVE_FOLDER_ID:
+        metadata["parents"] = [GOOGLE_DRIVE_FOLDER_ID]
+    expected_size = path.stat().st_size
+    # Idempotency: if the process died after Drive committed an upload but
+    # before SQLite recorded completion, reuse the already-uploaded file.
+    if job_id:
+        escaped_job = job_id.replace("\\", "\\\\").replace("'", "\\'")
+        existing = service.files().list(q=f"appProperties has {{ key='clipvaultJobId' and value='{escaped_job}' }} and trashed=false", spaces="drive", pageSize=5, fields="files(id,name,size,webViewLink)").execute().get("files", [])
+        for item in existing:
+            if int(item.get("size", -1)) == expected_size:
+                return {"id": item["id"], "name": item.get("name", filename), "size": expected_size,
+                        "webViewLink": item.get("webViewLink") or f"https://drive.google.com/file/d/{item['id']}/view"}
+            service.files().delete(fileId=item["id"]).execute()
+    last_error = None
+    for attempt in range(1, MAX_UPLOAD_RETRIES + 1):
+        media = MediaFileUpload(str(path), mimetype=mime_type, resumable=True, chunksize=YOUTUBE_CHUNK_SIZE)
+        request = service.files().create(body=metadata, media_body=media, fields="id,name,mimeType,size,webViewLink")
+        try:
+            response = None
+            while response is None:
+                _, response = request.next_chunk(num_retries=3)
+            remote = service.files().get(fileId=response["id"], fields="id,name,mimeType,size,webViewLink").execute()
+            local_size = expected_size
+            if int(remote.get("size", -1)) != local_size:
+                service.files().delete(fileId=remote["id"]).execute()
+                raise RuntimeError("Drive upload verification failed: remote size does not match local file size.")
+            return {"id": remote["id"], "name": remote.get("name", filename), "size": local_size,
+                    "webViewLink": remote.get("webViewLink") or f"https://drive.google.com/file/d/{remote['id']}/view"}
+        except HttpError as exc:
+            last_error = exc
+            if exc.resp.status not in {408, 429, 500, 502, 503, 504} or attempt == MAX_UPLOAD_RETRIES:
+                raise
+        except Exception as exc:
+            last_error = exc
+            if attempt == MAX_UPLOAD_RETRIES:
+                raise
+        time.sleep(min(60, 2 ** attempt))
+    raise RuntimeError(f"Google Drive upload failed after retries: {last_error}")
+
+
+def download_drive_file(file_id: str, destination: Path) -> Path:
+    """Restore the already-verified Drive artifact for a YouTube retry."""
+    from googleapiclient.http import MediaIoBaseDownload
+    creds = load_credentials()
+    if not creds:
+        raise RuntimeError("Google Drive is not connected.")
+    service = build("drive", "v3", credentials=creds, cache_discovery=False)
+    request = service.files().get_media(fileId=file_id)
+    with destination.open("wb") as handle:
+        downloader = MediaIoBaseDownload(handle, request, chunksize=YOUTUBE_CHUNK_SIZE)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk(num_retries=3)
+    if not destination.exists() or destination.stat().st_size <= 0:
+        raise RuntimeError("Could not restore the stored Drive video.")
+    return destination
