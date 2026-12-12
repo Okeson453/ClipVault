@@ -12,7 +12,7 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from googleapiclient.errors import HttpError
-from .config import CLIENT_SECRET_FILE, TOKEN_FILE, PUBLIC_BASE_URL, GOOGLE_DRIVE_FOLDER_ID, SESSION_SECRET, MAX_UPLOAD_RETRIES, DATA_DIR, YOUTUBE_CHUNK_SIZE
+from .config import CLIENT_SECRET_FILE, GOOGLE_CLIENT_SECRET_JSON, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_FILE, PUBLIC_BASE_URL, GOOGLE_DRIVE_FOLDER_ID, SESSION_SECRET, MAX_UPLOAD_RETRIES, DATA_DIR, YOUTUBE_CHUNK_SIZE
 
 class GoogleReconnectRequired(RuntimeError):
     """Stored Google authorization must be renewed by the account owner."""
@@ -27,8 +27,36 @@ def _cipher():
     return Fernet(key)
 
 
+def _client_config() -> dict | None:
+    """Return Google OAuth client config from env vars when no JSON file exists."""
+    if GOOGLE_CLIENT_SECRET_JSON:
+        try:
+            parsed = json.loads(GOOGLE_CLIENT_SECRET_JSON)
+        except json.JSONDecodeError as exc:
+            raise ValueError("GOOGLE_CLIENT_SECRET_JSON is not valid JSON.") from exc
+        if not isinstance(parsed, dict) or ("web" not in parsed and "installed" not in parsed):
+            raise ValueError("GOOGLE_CLIENT_SECRET_JSON must contain a 'web' or 'installed' client object.")
+        return parsed
+    if GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
+        return {
+            "web": {
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [f"{PUBLIC_BASE_URL}/auth/google/callback"],
+            }
+        }
+    return None
+
+
 def oauth_configured() -> bool:
-    return CLIENT_SECRET_FILE.is_file()
+    if CLIENT_SECRET_FILE.is_file():
+        return True
+    try:
+        return _client_config() is not None
+    except ValueError:
+        return False
 
 
 def load_credentials():
@@ -71,9 +99,13 @@ def save_credentials(creds):
 
 
 def create_oauth_flow(redirect_uri: str | None = None):
-    if not oauth_configured():
-        raise RuntimeError(f"Google OAuth client file not found: {CLIENT_SECRET_FILE}")
-    flow = Flow.from_client_secrets_file(str(CLIENT_SECRET_FILE), scopes=SCOPES)
+    if CLIENT_SECRET_FILE.is_file():
+        flow = Flow.from_client_secrets_file(str(CLIENT_SECRET_FILE), scopes=SCOPES)
+    else:
+        config = _client_config()
+        if config is None:
+            raise RuntimeError(f"Google OAuth client file not found: {CLIENT_SECRET_FILE}")
+        flow = Flow.from_client_config(config, scopes=SCOPES)
     flow.redirect_uri = redirect_uri or f"{PUBLIC_BASE_URL}/auth/google/callback"
     return flow
 
