@@ -71,7 +71,7 @@ def run_upload(monkeypatch, tmp_path, outcomes):
             return sessions[-1]
 
     monkeypatch.setattr("googleapiclient.discovery.build", lambda *a, **k: Service())
-    monkeypatch.setattr("app.drive.load_credentials", lambda: object())
+    monkeypatch.setattr("app.drive.load_youtube_credentials", lambda: object())
     monkeypatch.setattr(youtube.time, "sleep", lambda s: None)
     video = tmp_path / "v.mp4"
     video.write_bytes(b"x" * 10)

@@ -12,13 +12,14 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from googleapiclient.errors import HttpError
-from .config import CLIENT_SECRET_FILE, GOOGLE_CLIENT_SECRET_JSON, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_FILE, PUBLIC_BASE_URL, GOOGLE_DRIVE_FOLDER_ID, SESSION_SECRET, MAX_UPLOAD_RETRIES, DATA_DIR, YOUTUBE_CHUNK_SIZE
+from .config import CLIENT_SECRET_FILE, GOOGLE_CLIENT_SECRET_JSON, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_FILE, YOUTUBE_TOKEN_FILE, PUBLIC_BASE_URL, GOOGLE_DRIVE_FOLDER_ID, SESSION_SECRET, MAX_UPLOAD_RETRIES, DATA_DIR, YOUTUBE_CHUNK_SIZE
 
 class GoogleReconnectRequired(RuntimeError):
     """Stored Google authorization must be renewed by the account owner."""
 
 
-SCOPES = ["https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]
 LEGACY_TOKEN_FILE = DATA_DIR / "google_token.json"
 
 
@@ -59,15 +60,15 @@ def oauth_configured() -> bool:
         return False
 
 
-def load_credentials():
-    if not TOKEN_FILE.exists() and LEGACY_TOKEN_FILE != TOKEN_FILE and LEGACY_TOKEN_FILE.exists():
+def _load_credentials(token_file: Path, migrate_legacy: bool = False):
+    if migrate_legacy and not token_file.exists() and LEGACY_TOKEN_FILE != token_file and LEGACY_TOKEN_FILE.exists():
         # One-time migration from the original ClipVault V2 plaintext token file.
         legacy = Credentials.from_authorized_user_file(str(LEGACY_TOKEN_FILE))
-        save_credentials(legacy)
+        save_credentials(legacy, token_file=token_file)
         LEGACY_TOKEN_FILE.unlink(missing_ok=True)
-    if not TOKEN_FILE.exists():
+    if not token_file.exists():
         return None
-    stored = TOKEN_FILE.read_bytes()
+    stored = token_file.read_bytes()
     try:
         raw = _cipher().decrypt(stored)
         creds = Credentials.from_authorized_user_info(json.loads(raw))
@@ -76,7 +77,7 @@ def load_credentials():
         # plaintext path. Encrypt in place using an atomic replacement.
         try:
             creds = Credentials.from_authorized_user_info(json.loads(stored))
-            save_credentials(creds)
+            save_credentials(creds, token_file=token_file)
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError("Stored Google credentials cannot be decrypted. Check SESSION_SECRET and reconnect Drive.") from exc
     except (ValueError, json.JSONDecodeError) as exc:
@@ -84,40 +85,56 @@ def load_credentials():
     if creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
-            save_credentials(creds)
+            save_credentials(creds, token_file=token_file)
         except RefreshError as exc:
             raise GoogleReconnectRequired("Google authorization expired or was revoked. Reconnect Google from ClipVault.") from exc
     return creds if creds and creds.valid else None
 
 
-def save_credentials(creds):
+def load_credentials():
+    return _load_credentials(TOKEN_FILE, migrate_legacy=True)
+
+
+def load_youtube_credentials():
+    return _load_credentials(YOUTUBE_TOKEN_FILE)
+
+
+def save_credentials(creds, service: str = "drive", token_file: Path | None = None):
+    if token_file is None:
+        if service not in {"drive", "youtube"}:
+            raise ValueError("Unknown Google authorization service.")
+        token_file = TOKEN_FILE if service == "drive" else YOUTUBE_TOKEN_FILE
     encrypted = _cipher().encrypt(creds.to_json().encode())
-    tmp = TOKEN_FILE.with_suffix(TOKEN_FILE.suffix + ".tmp")
+    tmp = token_file.with_suffix(token_file.suffix + ".tmp")
     tmp.write_bytes(encrypted)
     os.chmod(tmp, 0o600)
-    tmp.replace(TOKEN_FILE)
+    tmp.replace(token_file)
 
 
-def create_oauth_flow(redirect_uri: str | None = None):
+def create_oauth_flow(service: str = "drive", redirect_uri: str | None = None):
+    scopes = DRIVE_SCOPES if service == "drive" else YOUTUBE_SCOPES if service == "youtube" else None
+    if scopes is None:
+        raise ValueError("Unknown Google authorization service.")
     if CLIENT_SECRET_FILE.is_file():
-        flow = Flow.from_client_secrets_file(str(CLIENT_SECRET_FILE), scopes=SCOPES)
+        flow = Flow.from_client_secrets_file(str(CLIENT_SECRET_FILE), scopes=scopes)
     else:
         config = _client_config()
         if config is None:
             raise RuntimeError(f"Google OAuth client file not found: {CLIENT_SECRET_FILE}")
-        flow = Flow.from_client_config(config, scopes=SCOPES)
+        flow = Flow.from_client_config(config, scopes=scopes)
     flow.redirect_uri = redirect_uri or f"{PUBLIC_BASE_URL}/auth/google/callback"
     return flow
 
 
 def drive_status():
     try:
-        creds = load_credentials()
+        drive_creds = load_credentials()
+        youtube_creds = load_youtube_credentials()
     except GoogleReconnectRequired:
         return {"configured": oauth_configured(), "connected": False, "reconnect_required": True, "folder_configured": bool(GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": False, "youtube_analytics_scope": False}
-    youtube_scope = bool(creds and creds.has_scopes(["https://www.googleapis.com/auth/youtube.upload"]))
-    analytics_scope = bool(creds and creds.has_scopes(["https://www.googleapis.com/auth/yt-analytics.readonly"]))
-    return {"configured": oauth_configured(), "connected": bool(creds), "folder_configured": bool(GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": youtube_scope, "youtube_analytics_scope": analytics_scope}
+    youtube_scope = bool(youtube_creds and youtube_creds.has_scopes(["https://www.googleapis.com/auth/youtube.upload"]))
+    analytics_scope = bool(youtube_creds and youtube_creds.has_scopes(["https://www.googleapis.com/auth/yt-analytics.readonly"]))
+    return {"configured": oauth_configured(), "connected": bool(drive_creds), "folder_configured": bool(GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": youtube_scope, "youtube_analytics_scope": analytics_scope}
 
 
 def upload_file(path: Path, filename: str, mime_type: str = "video/mp4", job_id: str | None = None) -> dict:

@@ -35,8 +35,8 @@ def upload_to_youtube(path: Path, metadata: dict, job_id: str) -> dict:
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
     from googleapiclient.errors import HttpError
-    from .drive import load_credentials
-    creds = load_credentials()
+    from .drive import load_youtube_credentials
+    creds = load_youtube_credentials()
     if not creds:
         raise RuntimeError("Google authorization is missing or expired. Reconnect Google with YouTube upload permission.")
     service = build('youtube', 'v3', credentials=creds, cache_discovery=False)
@@ -85,8 +85,8 @@ def fetch_video_analytics(video_id: str) -> dict:
     """Fetch lifetime channel-owner analytics for one published video."""
     from datetime import date, timedelta
     from googleapiclient.discovery import build
-    from .drive import load_credentials
-    creds = load_credentials()
+    from .drive import load_youtube_credentials
+    creds = load_youtube_credentials()
     if not creds or not creds.has_scopes(["https://www.googleapis.com/auth/yt-analytics.readonly"]):
         raise RuntimeError("YouTube Analytics permission is missing. Reconnect Google and grant analytics read access.")
     service = build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False)

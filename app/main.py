@@ -135,11 +135,13 @@ def logout(request: Request):
 def create_download(body: DownloadRequest, request: Request):
     require_login(request)
     try:
-        credentials = drive.load_credentials()
+        credentials = drive.load_youtube_credentials()
         if not credentials:
-            raise HTTPException(status_code=409, detail="Connect Google before starting a transfer.")
+            raise HTTPException(status_code=409, detail="Authorize YouTube upload and Analytics access before starting a transfer.")
+        if not drive.load_credentials():
+            raise HTTPException(status_code=409, detail="Connect Google Drive before starting a transfer.")
         if not credentials.has_scopes(["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]):
-            raise HTTPException(status_code=409, detail="Reconnect Google and approve YouTube upload and Analytics read permissions before starting a transfer.")
+            raise HTTPException(status_code=409, detail="Authorize YouTube upload and Analytics in the separate YouTube connection flow before starting a transfer.")
     except drive.GoogleReconnectRequired as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -206,12 +208,24 @@ def approve_download(job_id: str, request: Request):
 
 
 @app.get("/auth/google/start")
+@app.get("/auth/google/drive/start")
 def google_start(request: Request):
     require_login(request)
+    return _google_start(request, "drive")
+
+
+@app.get("/auth/google/youtube/start")
+def google_youtube_start(request: Request):
+    require_login(request)
+    return _google_start(request, "youtube")
+
+
+def _google_start(request: Request, service: str):
     try:
-        flow = drive.create_oauth_flow()
-        authorization_url, state = flow.authorization_url(access_type="offline", include_granted_scopes="true", prompt="consent", code_challenge_method="S256")
+        flow = drive.create_oauth_flow(service=service)
+        authorization_url, state = flow.authorization_url(access_type="offline", include_granted_scopes="false", prompt="consent", code_challenge_method="S256")
         request.session["oauth_state"] = state
+        request.session["oauth_service"] = service
         request.session["oauth_code_verifier"] = flow.code_verifier
         return RedirectResponse(authorization_url)
     except Exception as exc:
@@ -223,18 +237,21 @@ def google_callback(request: Request, state: str | None = None, code: str | None
     if error:
         return RedirectResponse("/?google=error")
     expected = request.session.pop("oauth_state", None)
-    if not expected or not state or not secrets.compare_digest(expected, state):
+    expected_service = request.session.pop("oauth_service", None)
+    if not expected or not state or not secrets.compare_digest(expected, state) or expected_service not in {"drive", "youtube"}:
         raise HTTPException(status_code=400, detail="Invalid OAuth state. Start the connection process again.")
     try:
-        flow = drive.create_oauth_flow()
+        flow = drive.create_oauth_flow(service=expected_service)
         flow.code_verifier = request.session.pop("oauth_code_verifier", None)
         if not code:
             raise ValueError("Google did not return an authorization code.")
         flow.fetch_token(code=code)
-        drive.save_credentials(flow.credentials)
-        from .database import clear_publish_pause
-        clear_publish_pause()
-        return RedirectResponse("/?google=connected")
+        drive.save_credentials(flow.credentials, service=expected_service)
+        connection = drive.drive_status()
+        if connection.get("connected") and connection.get("youtube_upload_scope") and connection.get("youtube_analytics_scope"):
+            from .database import clear_publish_pause
+            clear_publish_pause()
+        return RedirectResponse(f"/?google={expected_service}_connected")
     except Exception as exc:
         logger.exception("Google OAuth callback failed")
         raise HTTPException(status_code=400, detail="Google authorization failed. Check OAuth configuration and retry.") from exc

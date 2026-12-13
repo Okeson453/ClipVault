@@ -11,7 +11,7 @@ Use this only for videos you own or are authorized to download. ClipVault does n
 - A durable SQLite scheduler reserves at least three hours between completed YouTube uploads (configurable with `YOUTUBE_PUBLISH_INTERVAL_HOURS`, default `3`). Additional submissions remain in `pending_upload` and publish FIFO when the next slot opens.
 - Manual-review mode remains supported; approved videos join the same scheduled queue.
 - Dashboard tracks pending/publishing/published videos and exposes per-video views, estimated watch minutes, average view duration, likes, comments, and subscribers gained. Analytics refresh is on-demand to avoid unnecessary API quota usage.
-- Google OAuth now requests `youtube.upload` and `yt-analytics.readonly`; reconnect Google and approve the additional Analytics scope after upgrading.
+- Google OAuth requests Drive and YouTube permissions in separate consent flows to avoid Google's incompatible-scope `invalid_request` error. Drive and YouTube credentials are encrypted and stored separately.
 
 ## V2.4 reliability and publishing changes
 
@@ -76,7 +76,7 @@ For multi-replica/high-throughput deployment, migrate the queue to PostgreSQL an
    - Local: `http://localhost:8000/auth/google/callback`
    - Railway: `https://YOUR-RAILWAY-DOMAIN/auth/google/callback`
 6. Download the OAuth client JSON. Store it on the server at `/app/data/client_secret.json` (Railway Volume) or `data/client_secret.json` locally. Never commit it.
-7. ClipVault requests `drive.file` and `youtube.upload`. The same Google OAuth connection authorizes Drive storage and YouTube publishing. After upgrading from V2.2, click **Reconnect** and approve the additional YouTube upload permission; existing tokens do not automatically gain this scope.
+7. ClipVault requests `drive.file` in a Drive-only flow, then `youtube.upload` and `yt-analytics.readonly` in a separate YouTube-only flow. Connect Drive first, then click **Authorize YouTube**. Do not combine Drive and YouTube scopes into one Google OAuth request. Existing `google_token.enc` credentials remain the Drive token; the YouTube token is created separately.
 
 If an earlier ClipVault V2 installation used `data/google_token.json`, V2.4 migrates it to encrypted `google_token.enc` on the first credential read. Keep the same `SESSION_SECRET` used by the previous deployment during the upgrade. If that secret was lost or changed, reconnect Google Drive.
 
@@ -98,6 +98,7 @@ No local Docker installation is required.
    | `DATA_DIR` | `/app/data` |
    | `GOOGLE_CLIENT_SECRET_FILE` | `/app/data/client_secret.json` |
    | `GOOGLE_TOKEN_FILE` | `/app/data/google_token.enc` |
+   | `YOUTUBE_TOKEN_FILE` | `/app/data/youtube_token.enc` |
    | `MAX_VIDEO_GB` | `5` (adjust to available Volume space) |
    | `MAX_JOB_ATTEMPTS` | `4` |
    | `WORKER_POLL_SECONDS` | `3` |
@@ -114,7 +115,7 @@ No local Docker installation is required.
 5. Upload the Google OAuth client JSON to the mounted Volume as `/app/data/client_secret.json`. Do not paste its contents into source code or commit it to GitHub.
 6. In Google Cloud Console, add `https://YOUR-RAILWAY-DOMAIN/auth/google/callback` to the OAuth client's authorized redirect URIs. Ensure it exactly matches `PUBLIC_BASE_URL` plus `/auth/google/callback`.
 7. Deploy. Verify `https://YOUR-RAILWAY-DOMAIN/health` returns `status: ok`, `worker: running`, and `database: ok`.
-8. Open the app, sign in using `APP_PASSWORD`, connect Google (approve both Drive and YouTube permissions), and submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
+8. Open the app, sign in using `APP_PASSWORD`, connect Google Drive, then separately authorize YouTube upload and Analytics. Submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
 
 **Railway scaling:** keep one replica and one Uvicorn worker. Do not use `--workers 2`, multiple replicas, or a second worker service with this SQLite queue. Enable Railway restart-on-failure (already configured in `railway.json`). Monitor Volume usage; video temp files need room for the largest concurrent transfer. V2.4 processes one transfer at a time to avoid concurrent SQLite/volume pressure.
 
@@ -122,7 +123,7 @@ No local Docker installation is required.
 
 1. In the same Google Cloud project, enable **YouTube Data API v3**.
 2. Keep the OAuth consent screen configured and add the Google account that owns the target YouTube channel as a test user if the app remains in Testing mode.
-3. Reconnect Google from ClipVault after deploying V2.4 and approve YouTube upload access.
+3. After deploying, use **Authorize YouTube** in ClipVault to grant YouTube upload and Analytics access separately from Drive.
 4. The connected Google account determines the destination channel. Confirm that it is the intended channel before submitting jobs.
 5. YouTube may initially process uploaded videos; a successful API upload does not guarantee immediate public playback. API quota and channel restrictions still apply.
 

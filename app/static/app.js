@@ -52,13 +52,15 @@ function formatCountdown(seconds) { const h=Math.floor(seconds/3600),m=Math.floo
 async function refreshJobs() { try { const data = await api(`/api/downloads?limit=${jobLimit}`); totals = data.totals; publishSlot = data.publish_slot; renderJobs(data.jobs); const active = data.jobs.some(j => ['queued','processing','pending_upload','publishing'].includes(j.status)); if (!active && polling) { clearInterval(polling); polling = null; } } catch (e) { if (e.message !== 'Login required.') showNotice(e.message, true); } }
 async function init() {
   const config = await api('/api/config');
-  if (new URLSearchParams(location.search).get('google') === 'connected') showNotice('Google Drive connected successfully. You can start a transfer.');
+  if (new URLSearchParams(location.search).get('google') === 'drive_connected') showNotice('Google Drive connected. Next, authorize YouTube upload and Analytics.');
+  if (new URLSearchParams(location.search).get('google') === 'youtube_connected') showNotice('YouTube upload and Analytics authorized successfully.');
   if (new URLSearchParams(location.search).get('google') === 'error') showNotice('Google authorization was not completed.', true);
   if (config.auth_required && !config.authenticated) $('loginPanel').classList.remove('hidden'); else $('appPanel').classList.remove('hidden');
   if (!config.auth_required || config.authenticated) {
-  if (config.drive.connected && config.drive.youtube_upload_scope && config.drive.youtube_analytics_scope) { $('driveText').textContent = (config.drive.folder_configured ? 'Drive + YouTube + Analytics connected · configured Drive folder' : 'Drive + YouTube + Analytics connected · My Drive') + (config.metadata_ai_configured ? ` · DeepSeek ${config.metadata_model} metadata enabled` : ' · local metadata fallback') + ` · ${config.youtube_chunk_size_mb} MiB chunks · 3-hour publishing`; $('connectDrive').textContent = 'Reconnect ↗'; }
-  else if (config.drive.reconnect_required) { $('driveText').textContent = 'Google authorization expired · reconnect required'; $('connectDrive').textContent = 'Reconnect ↗'; }
-  else if (config.drive.connected) { $('driveText').textContent = 'Google permissions incomplete · reconnect and approve YouTube upload + Analytics read access'; $('connectDrive').textContent = 'Authorize YouTube ↗'; } else { $('driveText').textContent = 'Not connected · connect Google before starting'; }
+  if (config.drive.connected && config.drive.youtube_upload_scope && config.drive.youtube_analytics_scope) { $('driveText').textContent = (config.drive.folder_configured ? 'Drive + YouTube + Analytics connected · configured Drive folder' : 'Drive + YouTube + Analytics connected · My Drive') + (config.metadata_ai_configured ? ` · DeepSeek ${config.metadata_model} metadata enabled` : ' · local metadata fallback') + ` · ${config.youtube_chunk_size_mb} MiB chunks · 3-hour publishing`; $('connectDrive').href = '/auth/google/youtube/start'; $('connectDrive').textContent = 'Reconnect YouTube ↗'; }
+  else if (config.drive.reconnect_required) { $('driveText').textContent = 'Google Drive authorization expired · reconnect required'; $('connectDrive').href = '/auth/google/drive/start'; $('connectDrive').textContent = 'Reconnect Drive ↗'; }
+  else if (config.drive.connected) { $('driveText').textContent = 'Drive connected · authorize YouTube upload and Analytics separately'; $('connectDrive').href = '/auth/google/youtube/start'; $('connectDrive').textContent = 'Authorize YouTube ↗'; }
+  else { $('driveText').textContent = 'Drive not connected · connect Google Drive first'; $('connectDrive').href = '/auth/google/drive/start'; $('connectDrive').textContent = 'Connect Drive ↗'; }
   } else { $('driveText').textContent = 'Log in to view connection status'; }
   if (!config.auth_required || config.authenticated) { await refreshJobs(); polling = setInterval(refreshJobs, 2500); }
 }

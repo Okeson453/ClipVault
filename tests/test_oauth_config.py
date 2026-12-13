@@ -43,6 +43,23 @@ def test_oauth_from_id_and_secret_env(monkeypatch, tmp_path):
     assert flow.redirect_uri == "https://example.up.railway.app/auth/google/callback"
 
 
+def test_drive_and_youtube_oauth_use_disjoint_scope_requests(monkeypatch, tmp_path):
+    monkeypatch.setattr(drive, "CLIENT_SECRET_FILE", tmp_path / "missing.json")
+    monkeypatch.setattr(
+        drive,
+        "GOOGLE_CLIENT_SECRET_JSON",
+        json.dumps({"web": {"client_id": "test.apps.googleusercontent.com", "client_secret": "secret", "auth_uri": "https://accounts.google.com/o/oauth2/auth", "token_uri": "https://oauth2.googleapis.com/token", "redirect_uris": ["https://example.up.railway.app/auth/google/callback"]}}),
+    )
+    monkeypatch.setattr(drive, "GOOGLE_CLIENT_ID", "")
+    monkeypatch.setattr(drive, "GOOGLE_CLIENT_SECRET", "")
+
+    drive_flow = drive.create_oauth_flow(service="drive")
+    youtube_flow = drive.create_oauth_flow(service="youtube")
+    assert set(drive_flow.oauth2session.scope) == {"https://www.googleapis.com/auth/drive.file"}
+    assert set(youtube_flow.oauth2session.scope) == {"https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"}
+    assert set(drive_flow.oauth2session.scope).isdisjoint(youtube_flow.oauth2session.scope)
+
+
 def test_oauth_invalid_json_reports_unconfigured(monkeypatch, tmp_path):
     monkeypatch.setattr(drive, "CLIENT_SECRET_FILE", tmp_path / "missing.json")
     monkeypatch.setattr(drive, "GOOGLE_CLIENT_SECRET_JSON", "{not-json")
