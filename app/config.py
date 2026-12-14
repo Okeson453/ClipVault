@@ -28,6 +28,7 @@ MAX_UPLOAD_RETRIES = max(1, int(os.getenv("MAX_UPLOAD_RETRIES", "5")))
 FFMPEG_TIMEOUT_SECONDS = max(60, int(os.getenv("FFMPEG_TIMEOUT_SECONDS", "1800")))
 FFPROBE_TIMEOUT_SECONDS = max(15, int(os.getenv("FFPROBE_TIMEOUT_SECONDS", "60")))
 FFMPEG_THREADS = min(4, max(1, int(os.getenv("FFMPEG_THREADS", "2"))))
+WATERMARK_CRF = min(23, max(16, int(os.getenv("WATERMARK_CRF", "18"))))
 
 # Secure by default: only an explicit APP_ENV=development relaxes these checks.
 IS_PRODUCTION = os.getenv("APP_ENV", "production").strip().lower() != "development"

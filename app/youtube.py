@@ -4,9 +4,10 @@ import time
 from pathlib import Path
 from .config import YOUTUBE_CATEGORY_ID, YOUTUBE_DEFAULT_TAGS, YOUTUBE_DESCRIPTION_TEMPLATE, YOUTUBE_TITLE_PREFIX, MAX_UPLOAD_RETRIES, YOUTUBE_CHUNK_SIZE, YOUTUBE_CHUNK_SIZE_MB
 from .database import update_job
+from .metadata import append_hashtags, extract_hashtags, merge_hashtags
 
 
-def build_metadata(source_title: str, source_description: str | None, job_id: str, *, custom_title=None, custom_description=None, custom_tags=None, privacy_status="public") -> dict:
+def build_metadata(source_title: str, source_description: str | None, job_id: str, *, custom_title=None, custom_description=None, custom_tags=None, custom_hashtags=None, privacy_status="public") -> dict:
     title = re.sub(r'\s+', ' ', (source_title or 'New video').strip()).replace('<', '').replace('>', '')
     title = re.sub(r'\s*[|•]\s*(TikTok|TikTok video).*$', '', title, flags=re.I).strip()
     selected_title = (custom_title or title).strip()
@@ -14,7 +15,11 @@ def build_metadata(source_title: str, source_description: str | None, job_id: st
         selected_title = f"{YOUTUBE_TITLE_PREFIX}{selected_title}"
     title = selected_title.translate(str.maketrans({"<": "‹", ">": "›"})).strip()[:100]
     original = re.sub(r'\s+', ' ', (source_description or '').strip())
-    clean_tags = [str(tag).strip()[:30] for tag in (custom_tags or []) if str(tag).strip()]
+    description = custom_description.strip() if custom_description and custom_description.strip() else YOUTUBE_DESCRIPTION_TEMPLATE.format(title=title, source_description=original)
+    hashtags = merge_hashtags(extract_hashtags(source_description), custom_hashtags, extract_hashtags(description))
+    description = append_hashtags(description, hashtags)
+    hashtag_tags = [item.lstrip("#") for item in hashtags]
+    clean_tags = [str(tag).strip()[:30] for tag in [*(custom_tags or []), *hashtag_tags] if str(tag).strip()]
     tags = list(dict.fromkeys([*clean_tags, *YOUTUBE_DEFAULT_TAGS]))[:30]
     while tags and sum(len(tag) for tag in tags) + len(tags) - 1 > 450:
         tags.pop()
@@ -24,7 +29,6 @@ def build_metadata(source_title: str, source_description: str | None, job_id: st
             tags.append(word[:30])
         if len(tags) >= 30:
             break
-    description = custom_description.strip() if custom_description and custom_description.strip() else YOUTUBE_DESCRIPTION_TEMPLATE.format(title=title, source_description=original)
     description = description.translate(str.maketrans({"<": "‹", ">": "›"}))
     description = description.encode("utf-8")[:4900].decode("utf-8", errors="ignore")
     return {"snippet": {"title": title, "description": description[:5000], "tags": tags, "categoryId": YOUTUBE_CATEGORY_ID},

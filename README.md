@@ -21,6 +21,7 @@ Use this only for videos you own or are authorized to download. ClipVault does n
 - Google Drive and YouTube media transfers use resumable uploads with configurable 8 MiB or 16 MiB chunks (`YOUTUBE_CHUNK_SIZE_MB`, default 16 MiB). Chunks are multiples of YouTube's 256 KB alignment requirement. At 16 MiB, a 180–750 MB file takes roughly 11–45 chunk requests; at 8 MiB, roughly 22–90. Transfer duration still depends on network throughput.
 - YouTube upload progress is persisted in job history; Google client retries transient chunk failures within the active worker process.
 - DeepSeek V4.1 Flash (`deepseek-flash`) generates the YouTube title, description, tags and hashtags. Set `DEEPSEEK_API_KEY`; if the API is unavailable or the key is absent, deterministic local metadata is used instead.
+- TikTok caption hashtags and structured extractor tags are carried into YouTube's description and tag list; relevant related hashtags are added when available. Watermark encoding defaults to H.264 CRF 18 for better visual quality while retaining the source resolution; set `WATERMARK_CRF` between 16 and 23 to tune quality versus output size.
 - Each job can publish immediately after Drive verification or pause in `awaiting_approval`. Review mode exposes the verified Drive file and generated metadata in the dashboard; **Approve & publish publicly** releases the job to the worker. Approval survives restarts.
 - Public visibility remains the default; the job form also supports Unlisted and Private.
 - Continuous worker starts with the FastAPI lifespan and polls the queue without requiring the browser to remain open.
@@ -101,6 +102,7 @@ No local Docker installation is required.
    | `GOOGLE_TOKEN_FILE` | `/app/data/google_token.enc` |
    | `YOUTUBE_TOKEN_FILE` | `/app/data/youtube_token.enc` |
    | `FFMPEG_THREADS` | `2` (set to `1` for lower-memory services; max `4`) |
+   | `WATERMARK_CRF` | `18` (range `16`–`23`; lower is higher quality/larger output) |
    | `MAX_VIDEO_GB` | `5` (adjust to available Volume space) |
    | `MAX_JOB_ATTEMPTS` | `4` |
    | `WORKER_POLL_SECONDS` | `3` |

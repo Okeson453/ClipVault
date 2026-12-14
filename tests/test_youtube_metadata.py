@@ -25,6 +25,25 @@ def test_user_metadata_and_visibility_override_generated_defaults():
     assert result["status"]["privacyStatus"] == "unlisted"
 
 
+def test_tiktok_hashtags_and_related_hashtags_reach_youtube_description_and_tags():
+    result = build_metadata(
+        "Rockefeller Center Christmas Tree",
+        "The tree history #TikTokOriginal #ChristmasTree",
+        "job-tags",
+        custom_description="A rewritten YouTube description.",
+        custom_tags=["history"],
+        custom_hashtags=["#HolidayHistory", "#ChristmasTree"],
+    )
+    description = result["snippet"]["description"]
+    tags = result["snippet"]["tags"]
+    assert "#TikTokOriginal" in description
+    assert "#ChristmasTree" in description
+    assert "#HolidayHistory" in description
+    assert "TikTokOriginal" in tags
+    assert "ChristmasTree" in tags
+    assert "HolidayHistory" in tags
+
+
 
 def test_publish_failure_classification_only_pauses_real_outages():
     from app.publish_errors import classify_publish_failure

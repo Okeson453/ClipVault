@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 import pytest
 from app import watermark
 
@@ -19,6 +20,32 @@ def test_ffmpeg_sigkill_reports_likely_memory_limit(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="SIGKILL.*memory limit.*FFMPEG_THREADS"):
         watermark._run(["ffmpeg", "-i", "input.mp4"])
+
+
+def test_watermark_encode_uses_quality_setting_and_thread_caps(monkeypatch, tmp_path):
+    video = tmp_path / "input.mp4"
+    video.write_bytes(b"input")
+    commands = []
+
+    monkeypatch.setattr(watermark, "WATERMARK_ENABLED", True)
+    monkeypatch.setattr(watermark, "WATERMARK_CRF", 18)
+    monkeypatch.setattr(watermark, "FFMPEG_THREADS", 2)
+    monkeypatch.setattr(watermark, "_dimensions", lambda path: (1080, 1920))
+    monkeypatch.setattr(watermark, "_render_overlay", lambda width, height, path: path.write_bytes(b"overlay"))
+
+    def fake_run(command):
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"encoded")
+        return ""
+
+    monkeypatch.setattr(watermark, "_run", fake_run)
+    output = watermark.apply_watermark(video)
+
+    command = commands[0]
+    assert output.exists()
+    assert command[command.index("-crf") + 1] == "18"
+    assert command[command.index("-threads:v") + 1] == "2"
+    assert command[command.index("-filter_complex_threads") + 1] == "1"
 
 
 def test_overlay_contains_tiled_and_corner_brand_marks(tmp_path, monkeypatch):

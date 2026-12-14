@@ -8,7 +8,7 @@ from .drive import upload_file, download_drive_file
 from .validation import validate_tiktok_url
 from .watermark import apply_watermark
 from .youtube import build_metadata, upload_to_youtube
-from .metadata import generate_metadata
+from .metadata import append_hashtags, extract_hashtags, generate_metadata, merge_hashtags
 
 
 def _safe_filename(value: str) -> str:
@@ -47,6 +47,14 @@ def process_job(job: dict):
             info = ydl.extract_info(url, download=True)
             title = info.get("title") or "TikTok video"
             source_description = info.get("description") or ""
+            source_tag_values = []
+            for item in info.get("tags") or []:
+                if isinstance(item, dict):
+                    item = item.get("name") or item.get("hashtag") or ""
+                if isinstance(item, str) and item.strip():
+                    source_tag_values.append("#" + item.strip().lstrip("#"))
+            source_hashtags = merge_hashtags(extract_hashtags(source_description), source_tag_values)
+            source_description = append_hashtags(source_description, source_hashtags, limit=3500)
         candidates = [p for p in work_dir.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}]
         if not candidates:
             raise RuntimeError("yt-dlp produced no video file. Check source availability and FFmpeg installation.")
@@ -65,6 +73,7 @@ def process_job(job: dict):
             custom_title=current.get("custom_title") or generated.get("title"),
             custom_description=current.get("custom_description") or generated.get("description"),
             custom_tags=(current.get("custom_tags") or "").split(",") + generated.get("tags", []),
+            custom_hashtags=generated.get("hashtags", []),
             privacy_status=current.get("privacy_status") or "public")
         metadata_json = json.dumps(metadata, ensure_ascii=False)
         update_job(job_id, title=title, source_description=source_description, filename=final_name, file_size=size, metadata_json=metadata_json, stage="uploading-to-drive", progress=94)
@@ -115,6 +124,7 @@ def publish_job(job: dict):
                 custom_title=current.get("custom_title") or generated.get("title"),
                 custom_description=current.get("custom_description") or generated.get("description"),
                 custom_tags=(current.get("custom_tags") or "").split(",") + generated.get("tags", []),
+                custom_hashtags=generated.get("hashtags", []),
                 privacy_status=current.get("privacy_status") or "public")
         update_job(job_id, stage="youtube-uploading", progress=98)
         result = upload_to_youtube(video_path, metadata, job_id)
