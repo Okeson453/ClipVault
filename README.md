@@ -26,6 +26,7 @@ Use this only for videos you own or are authorized to download. ClipVault does n
 - Continuous worker starts with the FastAPI lifespan and polls the queue without requiring the browser to remain open.
 - Interrupted `processing` jobs are recovered on restart and queued again, subject to the retry limit.
 - Exponential retry scheduling for failed downloads/uploads; terminal failures can be manually retried from the UI.
+- FFmpeg watermark encoding limits filter threading to one and H.264 encoder threads to `FFMPEG_THREADS` (default `2`) to reduce peak memory on small hosts. A process exit of `-9` is reported as SIGKILL and usually indicates the host memory limit was exceeded; lower this setting to `1` or increase service memory if it recurs.
 - Google Drive upload idempotency uses a Drive `appProperties` job key, preventing duplicate uploads when a process restarts after Drive committed a file but before the database recorded completion.
 - Remote upload size is verified against the local file before the job is marked complete.
 - OAuth tokens are encrypted at rest using a key derived from `SESSION_SECRET`; a legacy V2 plaintext token is migrated once to encrypted storage. If Google refresh returns `invalid_grant` or a revoked-token error, the dashboard remains accessible and shows Reconnect instead of returning a configuration 500.
@@ -99,6 +100,7 @@ No local Docker installation is required.
    | `GOOGLE_CLIENT_SECRET_FILE` | `/app/data/client_secret.json` |
    | `GOOGLE_TOKEN_FILE` | `/app/data/google_token.enc` |
    | `YOUTUBE_TOKEN_FILE` | `/app/data/youtube_token.enc` |
+   | `FFMPEG_THREADS` | `2` (set to `1` for lower-memory services; max `4`) |
    | `MAX_VIDEO_GB` | `5` (adjust to available Volume space) |
    | `MAX_JOB_ATTEMPTS` | `4` |
    | `WORKER_POLL_SECONDS` | `3` |

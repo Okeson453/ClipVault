@@ -11,6 +11,16 @@ def test_ffmpeg_timeout_becomes_actionable_runtime_error(monkeypatch):
         watermark._run(["ffmpeg", "-version"])
 
 
+def test_ffmpeg_sigkill_reports_likely_memory_limit(monkeypatch):
+    monkeypatch.setattr(
+        watermark.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], -9, stdout="", stderr="libx264 encoding log"),
+    )
+    with pytest.raises(RuntimeError, match="SIGKILL.*memory limit.*FFMPEG_THREADS"):
+        watermark._run(["ffmpeg", "-i", "input.mp4"])
+
+
 def test_overlay_contains_tiled_and_corner_brand_marks(tmp_path, monkeypatch):
     from PIL import Image, ImageChops
 

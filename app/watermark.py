@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from PIL import Image, ImageChops, ImageFilter
-from .config import (DATA_DIR, WATERMARK_ENABLED, WATERMARK_OPACITY, WATERMARK_LOGO_PATH, WATERMARK_SCALE, WATERMARK_GAP, FFMPEG_TIMEOUT_SECONDS, FFPROBE_TIMEOUT_SECONDS, WATERMARK_CORNER_ENABLED, WATERMARK_POSITION, WATERMARK_MARGIN, WATERMARK_TILE_OPACITY, WATERMARK_TILE_SCALE)
+from .config import (DATA_DIR, WATERMARK_ENABLED, WATERMARK_OPACITY, WATERMARK_LOGO_PATH, WATERMARK_SCALE, WATERMARK_GAP, FFMPEG_TIMEOUT_SECONDS, FFPROBE_TIMEOUT_SECONDS, FFMPEG_THREADS, WATERMARK_CORNER_ENABLED, WATERMARK_POSITION, WATERMARK_MARGIN, WATERMARK_TILE_OPACITY, WATERMARK_TILE_SCALE)
 
 
 def _run(command: list[str]) -> str:
@@ -14,6 +14,8 @@ def _run(command: list[str]) -> str:
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{Path(command[0]).name} exceeded its {timeout}-second timeout and was terminated.") from exc
     if result.returncode:
+        if result.returncode == -9:
+            raise RuntimeError("FFmpeg was killed by SIGKILL (-9), likely because the host exceeded its memory limit. Reduce FFMPEG_THREADS or increase the service memory allocation. " + result.stderr[-1500:])
         raise RuntimeError(f"Command failed ({result.returncode}): {result.stderr[-2000:]}")
     return result.stdout
 
@@ -99,7 +101,7 @@ def apply_watermark(video: Path) -> Path:
     output_path = video.with_name(video.stem + "_okeson_watermarked.mp4")
     _render_overlay(width, height, overlay_path)
     try:
-        _run(["ffmpeg", "-y", "-i", str(video), "-i", str(overlay_path), "-filter_complex", "[1:v]format=rgba[wm];[0:v][wm]overlay=0:0:format=auto[v]", "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(output_path)])
+        _run(["ffmpeg", "-y", "-i", str(video), "-i", str(overlay_path), "-filter_complex_threads", "1", "-filter_complex", "[1:v]format=rgba[wm];[0:v][wm]overlay=0:0:format=auto[v]", "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-threads:v", str(FFMPEG_THREADS), "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(output_path)])
         if not output_path.is_file() or output_path.stat().st_size <= 0:
             raise RuntimeError("FFmpeg did not produce a valid watermarked MP4.")
         _dimensions(output_path)
