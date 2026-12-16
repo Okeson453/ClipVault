@@ -179,3 +179,64 @@ def test_manual_google_reconnect_pause_holds_queue_until_cleared(monkeypatch, tm
     assert database.claim_next_publish_job(10800) is None
     database.clear_publish_pause()
     assert database.publish_slot_status(10800)["publishing_paused"] is False
+
+
+def test_multi_account_schema_and_idempotent_account_creation(monkeypatch, tmp_path):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "accounts.sqlite3")
+    database.init_db()
+    first = database.create_or_get_account("Alice@example.com")
+    again = database.create_or_get_account("alice@example.com")
+    second = database.create_or_get_account("bob@example.com")
+    assert first["id"] == again["id"]
+    assert first["id"] != second["id"]
+    assert len(database.list_accounts()) == 3  # two accounts plus the legacy account
+    with database.connect() as db:
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert {r[1] for r in db.execute("PRAGMA table_info(jobs)")}.__contains__("account_id")
+
+
+def test_account_scoped_jobs_and_settings_are_isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "isolation.sqlite3")
+    database.init_db()
+    a = database.create_or_get_account("a@example.com")["id"]
+    b = database.create_or_get_account("b@example.com")["id"]
+    database.create_job("a-job", "https://www.tiktok.com/@a/video/1", account_id=a)
+    database.create_job("b-job", "https://www.tiktok.com/@b/video/2", account_id=b)
+    assert [job["id"] for job in database.list_jobs(account_id=a)] == ["a-job"]
+    assert database.get_job("b-job", account_id=a) is None
+    database.update_job("b-job", account_id=a, status="failed")
+    assert database.get_job("b-job", account_id=b)["status"] == "queued"
+    database.set_account_settings(a, {"folder": "drive-a"})
+    database.set_account_settings(b, {"folder": "drive-b"})
+    assert database.get_account_settings(a) != database.get_account_settings(b)
+
+
+def test_google_credentials_encrypted_per_account(monkeypatch, tmp_path):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "tokens.sqlite3")
+    database.init_db()
+    a = database.create_or_get_account("a@example.com")["id"]
+    b = database.create_or_get_account("b@example.com")["id"]
+    database.save_google_account(a, google_email="ga@gmail.com", access_token="secret-a", refresh_token="refresh-a", token_expiry=None, service="drive", drive_folder_id="folder-a")
+    database.save_google_account(a, google_email="ga@gmail.com", access_token="youtube-a", refresh_token="youtube-refresh-a", token_expiry=None, service="youtube", youtube_channel_id="channel-a")
+    database.save_google_account(b, google_email="gb@gmail.com", access_token="secret-b", refresh_token="refresh-b", token_expiry=None, drive_folder_id="folder-b", youtube_channel_id="channel-b")
+    with database.connect() as db:
+        stored = db.execute("SELECT encrypted_access_token FROM google_accounts WHERE account_id=?", (a,)).fetchone()[0]
+    assert stored != "secret-a"
+    assert database.get_google_account(a, service="drive", include_tokens=True)["access_token"] == "secret-a"
+    assert database.get_google_account(a, service="youtube", include_tokens=True)["access_token"] == "youtube-a"
+    assert database.get_google_account(b, include_tokens=True)["refresh_token"] == "refresh-b"
+
+
+def test_migration_backfills_legacy_and_backup_is_restorable(monkeypatch, tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    monkeypatch.setattr(database, "DB_PATH", path)
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY,url TEXT NOT NULL,status TEXT NOT NULL,stage TEXT NOT NULL,progress REAL NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,max_attempts INTEGER NOT NULL DEFAULT 4,next_attempt_at TEXT,error TEXT,drive_file_id TEXT,youtube_video_id TEXT,upload_unconfirmed INTEGER NOT NULL DEFAULT 0,publish_mode TEXT NOT NULL DEFAULT 'immediate',publish_approved INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)")
+        db.execute("INSERT INTO jobs(id,url,status,stage,created_at,updated_at) VALUES('old-job','https://www.tiktok.com/@x/video/3','failed','failed','2026','2026')")
+    database.init_db()
+    assert database.get_job("old-job")["account_id"] == "legacy"
+    assert (tmp_path / "legacy.sqlite3.pre-multi-account.bak").exists()
+    database.rollback_migration()
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT id FROM jobs").fetchone()[0] == "old-job"
