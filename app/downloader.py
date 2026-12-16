@@ -18,21 +18,22 @@ def _safe_filename(value: str) -> str:
 
 def process_job(job: dict):
     job_id, url, attempt, max_attempts = job["id"], job["url"], job["attempt"], job["max_attempts"]
+    account_id = job.get("account_id") or "legacy"
     work_dir = DOWNLOAD_DIR / job_id
     work_dir.mkdir(parents=True, exist_ok=True)
     try:
-        current = __import__("app.database", fromlist=["get_job"]).get_job(job_id) or job
+        current = __import__("app.database", fromlist=["get_job"]).get_job(job_id, account_id=account_id) or job
         if current.get("drive_file_id"):
             raise RuntimeError("Drive-verified jobs must be handled by the publishing queue, not the download worker.")
-        update_job(job_id, status="processing", stage="downloading", progress=0)
+        update_job(job_id, account_id=account_id, status="processing", stage="downloading", progress=0)
         def progress_hook(data):
             if data.get("status") == "downloading":
                 total = data.get("total_bytes") or data.get("total_bytes_estimate")
                 downloaded = data.get("downloaded_bytes", 0)
                 percent = min(88.0, downloaded / total * 88.0) if total else 0.0
-                update_job(job_id, stage="downloading", progress=round(percent, 1))
+                update_job(job_id, account_id=account_id, stage="downloading", progress=round(percent, 1))
             elif data.get("status") == "finished":
-                update_job(job_id, stage="merging", progress=90)
+                update_job(job_id, account_id=account_id, stage="merging", progress=90)
         import yt_dlp
         options = {
             "format": "bestvideo*+bestaudio/best",
@@ -62,7 +63,7 @@ def process_job(job: dict):
         size = video_path.stat().st_size
         if size <= 0 or size > MAX_VIDEO_GB * 1024**3:
             raise RuntimeError(f"Video is empty or exceeds the configured {MAX_VIDEO_GB:g} GB limit.")
-        update_job(job_id, stage="watermarking", progress=92)
+        update_job(job_id, account_id=account_id, stage="watermarking", progress=92)
         video_path = apply_watermark(video_path)
         size = video_path.stat().st_size
         if size <= 0 or size > MAX_VIDEO_GB * 1024**3:
@@ -76,22 +77,22 @@ def process_job(job: dict):
             custom_hashtags=generated.get("hashtags", []),
             privacy_status=current.get("privacy_status") or "public")
         metadata_json = json.dumps(metadata, ensure_ascii=False)
-        update_job(job_id, title=title, source_description=source_description, filename=final_name, file_size=size, metadata_json=metadata_json, stage="uploading-to-drive", progress=94)
-        uploaded = upload_file(video_path, final_name, "video/mp4", job_id=job_id)
+        update_job(job_id, account_id=account_id, title=title, source_description=source_description, filename=final_name, file_size=size, metadata_json=metadata_json, stage="uploading-to-drive", progress=94)
+        uploaded = upload_file(video_path, final_name, "video/mp4", job_id=job_id) if account_id == "legacy" else upload_file(video_path, final_name, "video/mp4", job_id=job_id, account_id=account_id)
         # Persist Drive receipt before any YouTube operation. This is the recovery checkpoint.
-        update_job(job_id, drive_file_id=uploaded["id"], drive_url=uploaded["webViewLink"], file_size=uploaded["size"], filename=uploaded["name"], stage="drive-stored", progress=96)
+        update_job(job_id, account_id=account_id, drive_file_id=uploaded["id"], drive_url=uploaded["webViewLink"], file_size=uploaded["size"], filename=uploaded["name"], stage="drive-stored", progress=96)
 
-        current = __import__("app.database", fromlist=["get_job"]).get_job(job_id) or {}
+        current = __import__("app.database", fromlist=["get_job"]).get_job(job_id, account_id=account_id) or {}
         if current.get("publish_mode") == "review" and not current.get("publish_approved") and not current.get("youtube_video_id"):
-            update_job(job_id, status="awaiting_approval", stage="awaiting-approval", progress=96, error=None, next_attempt_at=None)
+            update_job(job_id, account_id=account_id, status="awaiting_approval", stage="awaiting-approval", progress=96, error=None, next_attempt_at=None)
             return
         if current.get("youtube_video_id"):
-            update_job(job_id, status="completed", stage="completed", progress=100, youtube_progress=100, error=None, next_attempt_at=None)
+            update_job(job_id, account_id=account_id, status="completed", stage="completed", progress=100, youtube_progress=100, error=None, next_attempt_at=None)
             return
         if not current.get("drive_file_id"):
             raise RuntimeError("Publishing blocked: Drive storage has not been verified.")
         # YouTube publication is handled by the global 3-hour scheduler.
-        update_job(job_id, status="pending_upload", stage="pending-upload-slot", progress=96, error=None, next_attempt_at=None)
+        update_job(job_id, account_id=account_id, status="pending_upload", stage="pending-upload-slot", progress=96, error=None, next_attempt_at=None)
     except Exception as exc:
         fail_or_retry(job_id, f"{type(exc).__name__}: {exc}", attempt, max_attempts)
     finally:
@@ -105,16 +106,17 @@ def publish_job(job: dict):
     from .database import get_job, fail_publish
     from .drive import download_drive_file
     job_id = job["id"]
+    account_id = job.get("account_id") or "legacy"
     work_dir = DOWNLOAD_DIR / job_id
     work_dir.mkdir(parents=True, exist_ok=True)
     try:
-        current = get_job(job_id) or {}
+        current = get_job(job_id, account_id=account_id) or {}
         if not current.get("drive_file_id"):
             raise RuntimeError("Cannot publish: verified Google Drive artifact is missing.")
         if current.get("youtube_video_id"):
-            update_job(job_id, status="completed", stage="completed", progress=100, youtube_progress=100)
+            update_job(job_id, account_id=account_id, status="completed", stage="completed", progress=100, youtube_progress=100)
             return
-        video_path = download_drive_file(current["drive_file_id"], work_dir / (current.get("filename") or "clipvault.mp4"))
+        video_path = (download_drive_file(current["drive_file_id"], work_dir / (current.get("filename") or "clipvault.mp4")) if account_id == "legacy" else download_drive_file(current["drive_file_id"], work_dir / (current.get("filename") or "clipvault.mp4"), account_id=account_id))
         if current.get("metadata_json"):
             metadata = json.loads(current["metadata_json"])
         else:
@@ -126,21 +128,21 @@ def publish_job(job: dict):
                 custom_tags=(current.get("custom_tags") or "").split(",") + generated.get("tags", []),
                 custom_hashtags=generated.get("hashtags", []),
                 privacy_status=current.get("privacy_status") or "public")
-        update_job(job_id, stage="youtube-uploading", progress=98)
-        result = upload_to_youtube(video_path, metadata, job_id)
+        update_job(job_id, account_id=account_id, stage="youtube-uploading", progress=98)
+        result = upload_to_youtube(video_path, metadata, job_id) if account_id == "legacy" else upload_to_youtube(video_path, metadata, job_id, account_id=account_id)
         from .database import mark_publish_completed
-        update_job(job_id, youtube_video_id=result["id"], youtube_url=result["url"], youtube_progress=100, status="completed", stage="completed", progress=100, error=None, next_attempt_at=None, upload_unconfirmed=0)
+        update_job(job_id, account_id=account_id, youtube_video_id=result["id"], youtube_url=result["url"], youtube_progress=100, status="completed", stage="completed", progress=100, error=None, next_attempt_at=None, upload_unconfirmed=0)
         mark_publish_completed()
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         from .publish_errors import classify_publish_failure
         permanent, global_pause_seconds, pause_reason = classify_publish_failure(exc)
-        latest = get_job(job_id) or {}
+        latest = get_job(job_id, account_id=account_id) or {}
         if latest.get("youtube_video_id"):
             return
         if latest.get("upload_unconfirmed"):
             from .database import mark_publish_completed, UNCONFIRMED_MESSAGE
-            update_job(job_id, status="failed", stage="publish-unconfirmed", error=f"{UNCONFIRMED_MESSAGE} ({message})"[:1000], next_attempt_at=None)
+            update_job(job_id, account_id=account_id, status="failed", stage="publish-unconfirmed", error=f"{UNCONFIRMED_MESSAGE} ({message})"[:1000], next_attempt_at=None)
             mark_publish_completed()  # it may count as a publish, so keep the spacing
             return
         if exc.__class__.__name__ == "GoogleReconnectRequired":

@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 from starlette.middleware.sessions import SessionMiddleware
 from .config import APP_NAME, APP_PASSWORD, SESSION_SECRET, JOB_RETENTION_DAYS, PUBLIC_BASE_URL, DOWNLOAD_DIR, CLIENT_IP_HEADER
-from .database import init_db, create_job, get_job, list_jobs, prune_old_jobs, retry_job, approve_publish, cleanup_orphaned_workdirs, publish_slot_status, update_job, job_totals
+from .database import init_db, create_job, get_job, list_jobs, prune_old_jobs, retry_job, approve_publish, cleanup_orphaned_workdirs, publish_slot_status, update_job, job_totals, create_or_get_account, get_account, list_accounts, update_account, set_account_settings, get_account_settings
 from .validation import validate_tiktok_url, client_ip
 from . import drive
 from .worker import run_worker
@@ -53,6 +53,7 @@ class DownloadRequest(BaseModel):
     tags: str | None = None
     privacy_status: str = "public"
     publish_mode: str = "immediate"
+    account_id: str = "legacy"
 
     @field_validator("url")
     @classmethod
@@ -91,21 +92,65 @@ class DownloadRequest(BaseModel):
 class LoginRequest(BaseModel):
     password: str
 
+class AccountRequest(BaseModel):
+    email: str
+
+class SettingsRequest(BaseModel):
+    settings: dict
+
 def require_login(request: Request):
-    if APP_PASSWORD and not request.session.get("authenticated"):
-        raise HTTPException(status_code=401, detail="Login required.")
+    # This is a personal-use deployment. Account selection is not authentication.
+    return None
+
+def require_account(account_id: str):
+    account = get_account(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    if account["status"] != "active":
+        raise HTTPException(status_code=409, detail="This account is disabled.")
+    return account
 
 @app.get("/")
 def index():
     return FileResponse(STATIC_DIR / "index.html")
 
 @app.get("/api/config")
-def api_config(request: Request):
-    authenticated = (not APP_PASSWORD) or bool(request.session.get("authenticated"))
-    if not authenticated:
-        return {"auth_required": True, "authenticated": False}
-    drive_info = drive.drive_status()
-    return {"auth_required": bool(APP_PASSWORD), "authenticated": True, "drive": drive_info, "metadata_ai_configured": bool(DEEPSEEK_API_KEY), "metadata_model": DEEPSEEK_MODEL, "youtube_chunk_size_mb": YOUTUBE_CHUNK_SIZE_MB, "publish_interval_hours": YOUTUBE_PUBLISH_INTERVAL_SECONDS // 3600, "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
+def api_config(request: Request, account_id: str = Query("legacy")):
+    account = require_account(account_id)
+    authenticated = True
+    drive_info = drive.drive_status(account_id)
+    return {"auth_required": False, "authenticated": True, "account": account, "drive": drive_info, "metadata_ai_configured": bool(DEEPSEEK_API_KEY), "metadata_model": DEEPSEEK_MODEL, "youtube_chunk_size_mb": YOUTUBE_CHUNK_SIZE_MB, "publish_interval_hours": YOUTUBE_PUBLISH_INTERVAL_SECONDS // 3600, "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
+
+@app.get("/api/accounts")
+def api_accounts():
+    return {"accounts": list_accounts()}
+
+@app.post("/api/accounts", status_code=201)
+def api_create_account(body: AccountRequest):
+    try:
+        return create_or_get_account(body.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+@app.patch("/api/accounts/{account_id}")
+def api_update_account(account_id: str, body: AccountRequest | None = None, status: str | None = Query(None)):
+    try:
+        result = update_account(account_id, email=body.email if body else None, status=status)
+        if not result:
+            raise HTTPException(status_code=404, detail="Account not found.")
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+@app.get("/api/accounts/{account_id}/settings")
+def api_get_settings(account_id: str):
+    require_account(account_id)
+    return {"settings": get_account_settings(account_id)}
+
+@app.put("/api/accounts/{account_id}/settings")
+def api_put_settings(account_id: str, body: SettingsRequest):
+    require_account(account_id)
+    return {"settings": set_account_settings(account_id, body.settings)["settings"]}
 
 @app.post("/api/login")
 def login(body: LoginRequest, request: Request):
@@ -134,11 +179,12 @@ def logout(request: Request):
 @app.post("/api/downloads", status_code=202)
 def create_download(body: DownloadRequest, request: Request):
     require_login(request)
+    require_account(body.account_id)
     try:
-        credentials = drive.load_youtube_credentials()
+        credentials = drive.load_youtube_credentials(body.account_id)
         if not credentials:
             raise HTTPException(status_code=409, detail="Authorize YouTube upload and Analytics access before starting a transfer.")
-        if not drive.load_credentials():
+        if not drive.load_credentials(body.account_id):
             raise HTTPException(status_code=409, detail="Connect Google Drive before starting a transfer.")
         if not credentials.has_scopes(["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]):
             raise HTTPException(status_code=409, detail="Authorize YouTube upload and Analytics in the separate YouTube connection flow before starting a transfer.")
@@ -147,19 +193,19 @@ def create_download(body: DownloadRequest, request: Request):
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     job_id = str(uuid.uuid4())
-    create_job(job_id, body.url, body.title, body.description, body.tags, body.privacy_status, body.publish_mode)
+    create_job(job_id, body.url, body.title, body.description, body.tags, body.privacy_status, body.publish_mode, account_id=body.account_id)
     return {"id": job_id, "status": "queued"}
 
 @app.get("/api/downloads")
-def downloads(request: Request, limit: int = Query(100, ge=1, le=5000)):
-    require_login(request)
-    return {"jobs": list_jobs(limit), "totals": job_totals(), "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
+def downloads(request: Request, account_id: str = Query("legacy"), limit: int = Query(100, ge=1, le=5000)):
+    require_login(request); require_account(account_id)
+    return {"jobs": list_jobs(limit, account_id=account_id), "totals": job_totals(account_id), "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
 
 
 @app.post("/api/downloads/{job_id}/analytics/refresh")
-def refresh_analytics(job_id: str, request: Request):
-    require_login(request)
-    job = get_job(job_id)
+def refresh_analytics(job_id: str, request: Request, account_id: str = Query("legacy")):
+    require_login(request); require_account(account_id)
+    job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     if not job.get("youtube_video_id"):
@@ -167,65 +213,66 @@ def refresh_analytics(job_id: str, request: Request):
     try:
         from .youtube import fetch_video_analytics
         import json
-        metrics = fetch_video_analytics(job["youtube_video_id"])
-        update_job(job_id, analytics_json=json.dumps(metrics), analytics_updated_at=metrics["refreshed_at"])
+        metrics = fetch_video_analytics(job["youtube_video_id"], account_id=account_id)
+        update_job(job_id, account_id=account_id, analytics_json=json.dumps(metrics), analytics_updated_at=metrics["refreshed_at"])
         return {"analytics": metrics}
     except Exception as exc:
         logger.exception("Analytics refresh failed for %s", job_id)
         raise HTTPException(status_code=502, detail=f"Could not refresh YouTube analytics: {exc}") from exc
 
 @app.get("/api/downloads/{job_id}")
-def download_status(job_id: str, request: Request):
-    require_login(request)
-    job = get_job(job_id)
+def download_status(job_id: str, request: Request, account_id: str = Query("legacy")):
+    require_login(request); require_account(account_id)
+    job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     return job
 
 @app.post("/api/downloads/{job_id}/retry", status_code=202)
-def retry_download(job_id: str, request: Request):
-    require_login(request)
-    job = get_job(job_id)
+def retry_download(job_id: str, request: Request, account_id: str = Query("legacy")):
+    require_login(request); require_account(account_id)
+    job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     if job["status"] != "failed":
         raise HTTPException(status_code=409, detail="Only failed jobs can be retried.")
-    if not retry_job(job_id):
+    if not retry_job(job_id, account_id=account_id):
         raise HTTPException(status_code=409, detail="Job could not be queued for retry.")
     return {"id": job_id, "status": "queued"}
 
 @app.post("/api/downloads/{job_id}/approve", status_code=202)
-def approve_download(job_id: str, request: Request):
-    require_login(request)
-    job = get_job(job_id)
+def approve_download(job_id: str, request: Request, account_id: str = Query("legacy")):
+    require_login(request); require_account(account_id)
+    job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     if job["status"] != "awaiting_approval" or not job.get("drive_file_id"):
         raise HTTPException(status_code=409, detail="This job is not ready for publishing approval.")
-    if not approve_publish(job_id):
+    if not approve_publish(job_id, account_id=account_id):
         raise HTTPException(status_code=409, detail="Could not approve this video for publishing.")
     return {"id": job_id, "status": "queued", "message": "Approved for YouTube publishing."}
 
 
 @app.get("/auth/google/start")
 @app.get("/auth/google/drive/start")
-def google_start(request: Request):
-    require_login(request)
-    return _google_start(request, "drive")
+def google_start(request: Request, account_id: str = Query("legacy")):
+    require_login(request); require_account(account_id)
+    return _google_start(request, "drive", account_id)
 
 
 @app.get("/auth/google/youtube/start")
-def google_youtube_start(request: Request):
-    require_login(request)
-    return _google_start(request, "youtube")
+def google_youtube_start(request: Request, account_id: str = Query("legacy")):
+    require_login(request); require_account(account_id)
+    return _google_start(request, "youtube", account_id)
 
 
-def _google_start(request: Request, service: str):
+def _google_start(request: Request, service: str, account_id: str):
     try:
         flow = drive.create_oauth_flow(service=service)
         authorization_url, state = flow.authorization_url(access_type="offline", include_granted_scopes="false", prompt="consent", code_challenge_method="S256")
         request.session["oauth_state"] = state
         request.session["oauth_service"] = service
+        request.session["oauth_account_id"] = account_id
         request.session["oauth_code_verifier"] = flow.code_verifier
         return RedirectResponse(authorization_url)
     except Exception as exc:
@@ -238,6 +285,7 @@ def google_callback(request: Request, state: str | None = None, code: str | None
         return RedirectResponse("/?google=error")
     expected = request.session.pop("oauth_state", None)
     expected_service = request.session.pop("oauth_service", None)
+    account_id = request.session.pop("oauth_account_id", "legacy")
     if not expected or not state or not secrets.compare_digest(expected, state) or expected_service not in {"drive", "youtube"}:
         raise HTTPException(status_code=400, detail="Invalid OAuth state. Start the connection process again.")
     try:
@@ -246,12 +294,13 @@ def google_callback(request: Request, state: str | None = None, code: str | None
         if not code:
             raise ValueError("Google did not return an authorization code.")
         flow.fetch_token(code=code)
-        drive.save_credentials(flow.credentials, service=expected_service)
-        connection = drive.drive_status()
+        require_account(account_id)
+        drive.save_credentials(flow.credentials, service=expected_service, account_id=account_id)
+        connection = drive.drive_status(account_id)
         if connection.get("connected") and connection.get("youtube_upload_scope") and connection.get("youtube_analytics_scope"):
             from .database import clear_publish_pause
             clear_publish_pause()
-        return RedirectResponse(f"/?google={expected_service}_connected")
+        return RedirectResponse(f"/?google={expected_service}_connected&account_id={account_id}")
     except Exception as exc:
         logger.exception("Google OAuth callback failed")
         raise HTTPException(status_code=400, detail="Google authorization failed. Check OAuth configuration and retry.") from exc

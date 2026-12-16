@@ -35,12 +35,12 @@ def build_metadata(source_title: str, source_description: str | None, job_id: st
             "status": {"privacyStatus": privacy_status, "selfDeclaredMadeForKids": False}}
 
 
-def upload_to_youtube(path: Path, metadata: dict, job_id: str) -> dict:
+def upload_to_youtube(path: Path, metadata: dict, job_id: str, account_id: str = "legacy") -> dict:
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
     from googleapiclient.errors import HttpError
     from .drive import load_youtube_credentials
-    creds = load_youtube_credentials()
+    creds = load_youtube_credentials() if account_id == "legacy" else load_youtube_credentials(account_id)
     if not creds:
         raise RuntimeError("Google authorization is missing or expired. Reconnect Google with YouTube upload permission.")
     service = build('youtube', 'v3', credentials=creds, cache_discovery=False)
@@ -58,7 +58,7 @@ def upload_to_youtube(path: Path, metadata: dict, job_id: str) -> dict:
         # be one chunk ahead of ours.
         reach = YOUTUBE_CHUNK_SIZE * (2 if errored else 1)
         if not finalizing and request.resumable_progress + reach >= size:
-            update_job(job_id, upload_unconfirmed=1)
+            update_job(job_id, account_id=account_id, upload_unconfirmed=1)
             finalizing = True
         try:
             status, response = request.next_chunk(num_retries=3)
@@ -75,22 +75,22 @@ def upload_to_youtube(path: Path, metadata: dict, job_id: str) -> dict:
                     time.sleep(min(60, 2 ** failures))
                     continue
             if finalizing and (not started or code in {400, 401, 403, 429}):
-                update_job(job_id, upload_unconfirmed=0)  # definitely not created
+                update_job(job_id, account_id=account_id, upload_unconfirmed=0)  # definitely not created
             raise
         errored = False
         if response is not None:
             video_id = response['id']
             return {"id": video_id, "url": f"https://www.youtube.com/watch?v={video_id}"}
         if status:
-            update_job(job_id, stage=f'youtube-uploading-{YOUTUBE_CHUNK_SIZE_MB}MiB-chunks', youtube_progress=round(status.progress() * 100, 1))
+            update_job(job_id, account_id=account_id, stage=f'youtube-uploading-{YOUTUBE_CHUNK_SIZE_MB}MiB-chunks', youtube_progress=round(status.progress() * 100, 1))
 
 
-def fetch_video_analytics(video_id: str) -> dict:
+def fetch_video_analytics(video_id: str, account_id: str = "legacy") -> dict:
     """Fetch lifetime channel-owner analytics for one published video."""
     from datetime import date, timedelta
     from googleapiclient.discovery import build
     from .drive import load_youtube_credentials
-    creds = load_youtube_credentials()
+    creds = load_youtube_credentials() if account_id == "legacy" else load_youtube_credentials(account_id)
     if not creds or not creds.has_scopes(["https://www.googleapis.com/auth/yt-analytics.readonly"]):
         raise RuntimeError("YouTube Analytics permission is missing. Reconnect Google and grant analytics read access.")
     service = build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False)
