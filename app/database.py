@@ -287,9 +287,9 @@ def list_jobs(limit: int = 30, account_id: str | None = None):
     return [dict(row) for row in rows]
 
 
-def job_totals():
+def job_totals(account_id: str | None = None):
     with connect() as db:
-        row = db.execute("SELECT COUNT(*), COALESCE(SUM(status='pending_upload'),0), COALESCE(SUM(status='completed' AND youtube_video_id IS NOT NULL),0) FROM jobs").fetchone()
+        row = db.execute("SELECT COUNT(*), COALESCE(SUM(status='pending_upload'),0), COALESCE(SUM(status='completed' AND youtube_video_id IS NOT NULL),0) FROM jobs" + (" WHERE account_id=?" if account_id else ""), ((account_id,) if account_id else ())).fetchone()
     return {"total": row[0], "pending": row[1], "published": row[2]}
 
 
@@ -322,12 +322,12 @@ def fail_or_retry(job_id: str, error: str, attempt: int, max_attempts: int):
     update_job(job_id, status="queued", stage="retry-scheduled", error=f"Attempt {attempt}/{max_attempts} failed: {error}"[:1000], progress=0, next_attempt_at=retry_at)
 
 
-def retry_job(job_id: str):
+def retry_job(job_id: str, account_id: str | None = None):
     """Manually retry a failed job from its durable checkpoint where possible."""
     stamp = now_iso()
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT drive_file_id,publish_mode,publish_approved FROM jobs WHERE id=? AND status='failed'", (job_id,)).fetchone()
+        row = db.execute("SELECT drive_file_id,publish_mode,publish_approved FROM jobs WHERE id=? AND status='failed'" + (" AND account_id=?" if account_id else ""), (job_id, *((account_id,) if account_id else ()))).fetchone()
         if not row:
             db.commit()
             return False
@@ -338,16 +338,16 @@ def retry_job(job_id: str):
             status, stage = "pending_upload", "pending-upload-slot"
         else:
             status, stage = "queued", "queued"
-        changed = db.execute("UPDATE jobs SET status=?,stage=?,progress=CASE WHEN ? THEN 96 ELSE 0 END,error=NULL,metadata_json=CASE WHEN ? THEN NULL ELSE metadata_json END,attempts=0,publish_attempts=0,upload_unconfirmed=0,next_attempt_at=?,updated_at=? WHERE id=? AND status='failed'", (status, stage, int(has_drive), int(has_drive), stamp, stamp, job_id)).rowcount
+        changed = db.execute("UPDATE jobs SET status=?,stage=?,progress=CASE WHEN ? THEN 96 ELSE 0 END,error=NULL,metadata_json=CASE WHEN ? THEN NULL ELSE metadata_json END,attempts=0,publish_attempts=0,upload_unconfirmed=0,next_attempt_at=?,updated_at=? WHERE id=? AND status='failed'" + (" AND account_id=?" if account_id else ""), (status, stage, int(has_drive), int(has_drive), stamp, stamp, job_id, *((account_id,) if account_id else ()))).rowcount
         db.commit()
     return bool(changed)
 
 
-def approve_publish(job_id: str):
+def approve_publish(job_id: str, account_id: str | None = None):
     """Release a Drive-verified job from manual review into the publish queue."""
     stamp = now_iso()
     with connect() as db:
-        changed = db.execute("UPDATE jobs SET status='pending_upload',stage='pending-upload-slot',publish_approved=1,error=NULL,next_attempt_at=?,updated_at=? WHERE id=? AND status='awaiting_approval' AND drive_file_id IS NOT NULL", (stamp, stamp, job_id)).rowcount
+        changed = db.execute("UPDATE jobs SET status='pending_upload',stage='pending-upload-slot',publish_approved=1,error=NULL,next_attempt_at=?,updated_at=? WHERE id=? AND status='awaiting_approval' AND drive_file_id IS NOT NULL" + (" AND account_id=?" if account_id else ""), (stamp, stamp, job_id, *((account_id,) if account_id else ()))).rowcount
     return bool(changed)
 
 def claim_next_publish_job(interval_seconds: int):

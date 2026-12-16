@@ -12,6 +12,8 @@ from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from googleapiclient.errors import HttpError
+from datetime import datetime
+from . import database
 from .config import CLIENT_SECRET_FILE, GOOGLE_CLIENT_SECRET_JSON, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, TOKEN_FILE, YOUTUBE_TOKEN_FILE, PUBLIC_BASE_URL, GOOGLE_DRIVE_FOLDER_ID, SESSION_SECRET, MAX_UPLOAD_RETRIES, DATA_DIR, YOUTUBE_CHUNK_SIZE
 
 class GoogleReconnectRequired(RuntimeError):
@@ -91,15 +93,60 @@ def _load_credentials(token_file: Path, migrate_legacy: bool = False):
     return creds if creds and creds.valid else None
 
 
-def load_credentials():
-    return _load_credentials(TOKEN_FILE, migrate_legacy=True)
+def _account_credentials(account_id: str, service: str):
+    account = database.get_account(account_id)
+    if not account or account.get("status") != "active":
+        return None
+    stored = database.get_google_account(account_id, service=service, include_tokens=True)
+    if not stored:
+        # Import the existing global credentials into the designated legacy account
+        # on first use; subsequent refreshes update only that account's database row.
+        if account_id == "legacy":
+            legacy = _load_credentials(TOKEN_FILE if service == "drive" else YOUTUBE_TOKEN_FILE,
+                                       migrate_legacy=(service == "drive"))
+            if legacy:
+                _save_account_credentials(account_id, service, legacy)
+                return legacy
+        return None
+    config = _client_config() or (json.loads(CLIENT_SECRET_FILE.read_text()) if CLIENT_SECRET_FILE.is_file() else {})
+    client = config.get("web") or config.get("installed") or {}
+    scopes = DRIVE_SCOPES if service == "drive" else YOUTUBE_SCOPES
+    expiry = datetime.fromisoformat(stored["token_expiry"]) if stored.get("token_expiry") else None
+    creds = Credentials(token=stored.get("access_token"), refresh_token=stored.get("refresh_token"),
+        token_uri=client.get("token_uri", "https://oauth2.googleapis.com/token"),
+        client_id=client.get("client_id", GOOGLE_CLIENT_ID), client_secret=client.get("client_secret", GOOGLE_CLIENT_SECRET),
+        scopes=scopes, expiry=expiry)
+    if creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+        except RefreshError as exc:
+            raise GoogleReconnectRequired("Google authorization expired or was revoked. Reconnect this account from ClipVault.") from exc
+        _save_account_credentials(account_id, service, creds)
+    return creds if creds.valid else None
 
 
-def load_youtube_credentials():
-    return _load_credentials(YOUTUBE_TOKEN_FILE)
+def _save_account_credentials(account_id: str, service: str, creds):
+    old = database.get_google_account(account_id, service=service) or {}
+    expiry = creds.expiry.isoformat() if creds.expiry else None
+    database.save_google_account(account_id, service=service, google_email=old.get("google_email"),
+        access_token=creds.token, refresh_token=creds.refresh_token, token_expiry=expiry,
+        drive_folder_id=old.get("drive_folder_id"), youtube_channel_id=old.get("youtube_channel_id"))
 
 
-def save_credentials(creds, service: str = "drive", token_file: Path | None = None):
+def load_credentials(account_id: str = "legacy"):
+    return _account_credentials(account_id, "drive")
+
+
+def load_youtube_credentials(account_id: str = "legacy"):
+    return _account_credentials(account_id, "youtube")
+
+
+def save_credentials(creds, service: str = "drive", token_file: Path | None = None, account_id: str | None = None):
+    if account_id:
+        if service not in {"drive", "youtube"}:
+            raise ValueError("Unknown Google authorization service.")
+        _save_account_credentials(account_id, service, creds)
+        return
     if token_file is None:
         if service not in {"drive", "youtube"}:
             raise ValueError("Unknown Google authorization service.")
@@ -126,27 +173,30 @@ def create_oauth_flow(service: str = "drive", redirect_uri: str | None = None):
     return flow
 
 
-def drive_status():
+def drive_status(account_id: str = "legacy"):
+    record = database.get_google_account(account_id, service="drive") or {}
     try:
-        drive_creds = load_credentials()
-        youtube_creds = load_youtube_credentials()
+        drive_creds = load_credentials(account_id)
+        youtube_creds = load_youtube_credentials(account_id)
     except GoogleReconnectRequired:
-        return {"configured": oauth_configured(), "connected": False, "reconnect_required": True, "folder_configured": bool(GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": False, "youtube_analytics_scope": False}
+        return {"configured": oauth_configured(), "connected": False, "reconnect_required": True, "folder_configured": bool(record.get("drive_folder_id") or GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": False, "youtube_analytics_scope": False}
     youtube_scope = bool(youtube_creds and youtube_creds.has_scopes(["https://www.googleapis.com/auth/youtube.upload"]))
     analytics_scope = bool(youtube_creds and youtube_creds.has_scopes(["https://www.googleapis.com/auth/yt-analytics.readonly"]))
-    return {"configured": oauth_configured(), "connected": bool(drive_creds), "folder_configured": bool(GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": youtube_scope, "youtube_analytics_scope": analytics_scope}
+    return {"configured": oauth_configured(), "connected": bool(drive_creds), "folder_configured": bool(record.get("drive_folder_id") or GOOGLE_DRIVE_FOLDER_ID), "youtube_upload_scope": youtube_scope, "youtube_analytics_scope": analytics_scope}
 
 
-def upload_file(path: Path, filename: str, mime_type: str = "video/mp4", job_id: str | None = None) -> dict:
-    creds = load_credentials()
+def upload_file(path: Path, filename: str, mime_type: str = "video/mp4", job_id: str | None = None, account_id: str = "legacy") -> dict:
+    creds = load_credentials(account_id)
     if not creds:
         raise RuntimeError("Google Drive is not connected. Reconnect Drive from the app.")
     service = build("drive", "v3", credentials=creds, cache_discovery=False)
     metadata = {"name": filename}
     if job_id:
         metadata["appProperties"] = {"clipvaultJobId": job_id}
-    if GOOGLE_DRIVE_FOLDER_ID:
-        metadata["parents"] = [GOOGLE_DRIVE_FOLDER_ID]
+    google_account = database.get_google_account(account_id, service="drive") or {}
+    folder_id = google_account.get("drive_folder_id") or GOOGLE_DRIVE_FOLDER_ID
+    if folder_id:
+        metadata["parents"] = [folder_id]
     expected_size = path.stat().st_size
     # Idempotency: if the process died after Drive committed an upload but
     # before SQLite recorded completion, reuse the already-uploaded file.
@@ -185,10 +235,10 @@ def upload_file(path: Path, filename: str, mime_type: str = "video/mp4", job_id:
     raise RuntimeError(f"Google Drive upload failed after retries: {last_error}")
 
 
-def download_drive_file(file_id: str, destination: Path) -> Path:
+def download_drive_file(file_id: str, destination: Path, account_id: str = "legacy") -> Path:
     """Restore the already-verified Drive artifact for a YouTube retry."""
     from googleapiclient.http import MediaIoBaseDownload
-    creds = load_credentials()
+    creds = load_credentials(account_id)
     if not creds:
         raise RuntimeError("Google Drive is not connected.")
     service = build("drive", "v3", credentials=creds, cache_discovery=False)

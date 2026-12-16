@@ -4,6 +4,14 @@ ClipVault accepts a public TikTok video URL, downloads the best stream yt-dlp ca
 
 Use this only for videos you own or are authorized to download. ClipVault does not bypass private-video restrictions, DRM, access controls, or creator watermarks. Source availability and permitted downloading vary by video, region, account, and platform policy.
 
+## Multi-account data isolation
+
+ClipVault supports multiple email-labelled accounts in one personal workspace. Create or select an account in the dashboard; each account has separate job history, Drive OAuth credentials, YouTube OAuth credentials, settings, and Drive destination metadata. This is an account-management feature, not a user login system: there is no app-password gate or user registration/authentication. Do not expose an unauthenticated personal-use deployment to the public internet.
+
+SQLite migrations create a one-time `jobs.sqlite3.pre-multi-account.bak` backup before schema changes and move existing jobs into `legacy@clipvault.local` (account ID `legacy`). Existing encrypted token files are imported into the legacy account when first used. OAuth token rows are encrypted using a key derived from `SESSION_SECRET`; preserve that secret across restarts and deployments. To roll back, stop the app and call `app.database.rollback_migration()` before restoring/starting the old code; this restores the pre-migration database backup, so later account changes will not be retained.
+
+The current publishing cadence remains a shared three-hour scheduler across accounts; account credentials, folders, and job history remain separate.
+
 ## V2.5
 
 ### Three-hour YouTube publishing scheduler and analytics dashboard
@@ -32,7 +40,7 @@ Use this only for videos you own or are authorized to download. ClipVault does n
 - Remote upload size is verified against the local file before the job is marked complete.
 - OAuth tokens are encrypted at rest using a key derived from `SESSION_SECRET`; a legacy V2 plaintext token is migrated once to encrypted storage. If Google refresh returns `invalid_grant` or a revoked-token error, the dashboard remains accessible and shows Reconnect instead of returning a configuration 500.
 - Startup cleanup removes orphaned job directories without deleting queued jobs.
-- Production startup requires a strong application password and session secret.
+- OAuth state protection and encrypted token storage require a strong session secret; the personal app does not require application-password login.
 - Railway native Python deployment is the default. Docker and Docker Compose remain supported alternatives.
 
 ## Architecture and operating constraints
@@ -95,7 +103,6 @@ No local Docker installation is required.
    |---|---|
    | `APP_ENV` | `production` |
    | `SESSION_SECRET` | Random secret, at least 32 characters |
-   | `APP_PASSWORD` | Strong unique password, at least 16 characters |
    | `PUBLIC_BASE_URL` | `https://YOUR-RAILWAY-DOMAIN` |
    | `DATA_DIR` | `/app/data` |
    | `GOOGLE_CLIENT_SECRET_FILE` | `/app/data/client_secret.json` |
@@ -119,7 +126,7 @@ No local Docker installation is required.
 5. Upload the Google OAuth client JSON to the mounted Volume as `/app/data/client_secret.json`. Do not paste its contents into source code or commit it to GitHub.
 6. In Google Cloud Console, add `https://YOUR-RAILWAY-DOMAIN/auth/google/callback` to the OAuth client's authorized redirect URIs. Ensure it exactly matches `PUBLIC_BASE_URL` plus `/auth/google/callback`.
 7. Deploy. Verify `https://YOUR-RAILWAY-DOMAIN/health` returns `status: ok`, `worker: running`, and `database: ok`.
-8. Open the app, sign in using `APP_PASSWORD`, connect Google Drive, then separately authorize YouTube upload and Analytics. Submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
+8. Open the app, select or add an account by email, connect that account’s Google Drive, then separately authorize its YouTube upload and Analytics. Submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
 
 **Railway scaling:** keep one replica and one Uvicorn worker. Do not use `--workers 2`, multiple replicas, or a second worker service with this SQLite queue. Enable Railway restart-on-failure (already configured in `railway.json`). Monitor Volume usage; video temp files need room for the largest concurrent transfer. V2.4 processes one transfer at a time to avoid concurrent SQLite/volume pressure.
 
@@ -147,7 +154,6 @@ Install FFmpeg and ensure `ffmpeg` is on `PATH`. Copy `.env.example` to `.env`, 
 ```env
 APP_ENV=development
 SESSION_SECRET=your-long-random-secret-at-least-32-characters
-APP_PASSWORD=your-local-password
 PUBLIC_BASE_URL=http://localhost:8000
 DATA_DIR=./data
 GOOGLE_CLIENT_SECRET_FILE=./data/client_secret.json
@@ -188,9 +194,10 @@ The Compose file persists `/app/data` to `./data`, restarts the service unless s
 ## Health and API
 
 - `GET /health` and `GET /api/health` — worker/database health.
-- `GET /api/config` — authentication and Drive connection state.
-- `POST /api/login` — app password login.
-- `POST /api/logout` — clear browser session.
+- `GET /api/config?account_id=...` — selected-account connection state.
+- `GET/POST /api/accounts` — list accounts or create/retrieve an email-labelled account.
+- `/api/accounts/{account_id}/settings` — read/update that account’s JSON settings.
+- Account-scoped job and OAuth routes accept `account_id`; the dashboard sends the selected account automatically.
 - `GET /auth/google/start` — begin Google OAuth.
 - `GET /auth/google/callback` — OAuth callback.
 - `POST /api/downloads` — queue `{"url":"https://www.tiktok.com/@creator/video/..."}`.

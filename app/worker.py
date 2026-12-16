@@ -1,7 +1,7 @@
 """Independent download and publishing loops over one durable SQLite queue."""
 import asyncio
 import logging
-from .database import claim_next_job, claim_next_publish_job
+from .database import claim_next_job, claim_next_publish_job, get_job
 from .downloader import process_job, publish_job
 from .config import WORKER_POLL_SECONDS, YOUTUBE_PUBLISH_INTERVAL_SECONDS
 
@@ -28,6 +28,7 @@ async def _publish_loop(stop_event):
         try:
             job = await asyncio.to_thread(claim_next_publish_job, YOUTUBE_PUBLISH_INTERVAL_SECONDS)
             if job:
+                job = await asyncio.to_thread(get_job, job["id"]) or job
                 logger.info("Publishing scheduled video %s", job["id"])
                 await asyncio.to_thread(publish_job, job)
                 continue
