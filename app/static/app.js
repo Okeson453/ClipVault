@@ -54,30 +54,51 @@ function fmtDuration(v) { const n = Number(v || 0); return `${Math.floor(n/60)}m
 function formatCountdown(seconds) { const h=Math.floor(seconds/3600),m=Math.floor((seconds%3600)/60),s=seconds%60; return `${h}h ${m}m ${s}s`; }
 async function refreshJobs() { try { const data = await api(`/api/downloads?limit=${jobLimit}`); totals = data.totals; publishSlot = data.publish_slot; renderJobs(data.jobs); const active = data.jobs.some(j => ['queued','processing','pending_upload','publishing'].includes(j.status)); if (!active && polling) { clearInterval(polling); polling = null; } } catch (e) { if (e.message !== 'Login required.') showNotice(e.message, true); } }
 async function init() {
-  const initialConfig = await api('/api/config');
-  if (initialConfig.auth_required && !initialConfig.authenticated) {
+  const config = await api('/api/config');
+  if (config.auth_required && !config.authenticated) {
     $('loginPanel').classList.remove('hidden');
     $('appPanel').classList.add('hidden');
     return;
   }
   $('loginPanel').classList.add('hidden');
-  const {accounts} = await api('/api/accounts');
-  const selector = $('accountSelect');
-  selector.innerHTML = accounts.map(a => `<option value="${esc(a.id)}">${esc(a.email)}${a.status === 'active' ? '' : ` · ${esc(a.status)}`}</option>`).join('');
-  if (!accounts.some(a => a.id === activeAccountId)) activeAccountId = accounts[0]?.id || 'legacy';
-  selector.value = activeAccountId;
-  const config = await api('/api/config');
-  if (new URLSearchParams(location.search).get('google') === 'drive_connected') showNotice('Google Drive connected. Next, authorize YouTube upload and Analytics.');
-  if (new URLSearchParams(location.search).get('google') === 'youtube_connected') showNotice('YouTube upload and Analytics authorized successfully.');
-  if (new URLSearchParams(location.search).get('google') === 'error') showNotice('Google authorization was not completed.', true);
-  if (config.auth_required && !config.authenticated) $('loginPanel').classList.remove('hidden'); else $('appPanel').classList.remove('hidden');
-  if (!config.auth_required || config.authenticated) {
-  if (config.drive.connected && config.drive.youtube_upload_scope && config.drive.youtube_analytics_scope) { $('driveText').textContent = (config.drive.folder_configured ? 'Drive + YouTube + Analytics connected · configured Drive folder' : 'Drive + YouTube + Analytics connected · My Drive') + (config.metadata_ai_configured ? ` · DeepSeek ${config.metadata_model} metadata enabled` : ' · local metadata fallback') + ` · ${config.youtube_chunk_size_mb} MiB chunks · 3-hour publishing`; $('connectDrive').href = `/auth/google/youtube/start?account_id=${encodeURIComponent(activeAccountId)}`; $('connectDrive').textContent = 'Reconnect YouTube ↗'; }
-  else if (config.drive.reconnect_required) { $('driveText').textContent = 'Google Drive authorization expired · reconnect required'; $('connectDrive').href = `/auth/google/drive/start?account_id=${encodeURIComponent(activeAccountId)}`; $('connectDrive').textContent = 'Reconnect Drive ↗'; }
-  else if (config.drive.connected) { $('driveText').textContent = 'Drive connected · authorize YouTube upload and Analytics separately'; $('connectDrive').href = `/auth/google/youtube/start?account_id=${encodeURIComponent(activeAccountId)}`; $('connectDrive').textContent = 'Authorize YouTube ↗'; }
-  else { $('driveText').textContent = 'Drive not connected · connect Google Drive first'; $('connectDrive').href = `/auth/google/drive/start?account_id=${encodeURIComponent(activeAccountId)}`; $('connectDrive').textContent = 'Connect Drive ↗'; }
-  } else { $('driveText').textContent = 'Log in to view connection status'; }
-  if (!config.auth_required || config.authenticated) { await refreshJobs(); polling = setInterval(refreshJobs, 2500); }
+  $('appPanel').classList.remove('hidden');
+  const googleState = new URLSearchParams(location.search).get('google');
+  if (googleState === 'drive_connected') showNotice('Google Drive connected. Next, authorize YouTube upload and Analytics.');
+  if (googleState === 'youtube_connected') showNotice('YouTube upload and Analytics authorized successfully.');
+  if (googleState === 'error') showNotice('Google authorization was not completed.', true);
+
+  if (config.identity_required || !config.account) {
+    $('accountIdentity').textContent = 'Connect Google to start';
+    $('identitySetup').classList.remove('hidden');
+    $('workspace').classList.add('hidden');
+    $('connectIdentity').href = '/auth/google/drive/start';
+    return;
+  }
+
+  activeAccountId = config.account.id;
+  localStorage.setItem('clipvault.account_id', activeAccountId);
+  $('accountIdentity').textContent = config.account.email;
+  $('identitySetup').classList.add('hidden');
+  $('workspace').classList.remove('hidden');
+  if (config.drive.connected && config.drive.youtube_upload_scope && config.drive.youtube_analytics_scope) {
+    $('driveText').textContent = (config.drive.folder_configured ? 'Drive + YouTube + Analytics connected · configured Drive folder' : 'Drive + YouTube + Analytics connected · My Drive') + (config.metadata_ai_configured ? ` · DeepSeek ${config.metadata_model} metadata enabled` : ' · local metadata fallback') + ` · ${config.youtube_chunk_size_mb} MiB chunks · 3-hour publishing`;
+    $('connectDrive').href = `/auth/google/youtube/start?account_id=${encodeURIComponent(activeAccountId)}`;
+    $('connectDrive').textContent = 'Reconnect YouTube ↗';
+  } else if (config.drive.reconnect_required) {
+    $('driveText').textContent = 'Google Drive authorization expired · reconnect required';
+    $('connectDrive').href = `/auth/google/drive/start?account_id=${encodeURIComponent(activeAccountId)}`;
+    $('connectDrive').textContent = 'Reconnect Drive ↗';
+  } else if (config.drive.connected) {
+    $('driveText').textContent = 'Drive connected · authorize YouTube upload and Analytics separately';
+    $('connectDrive').href = `/auth/google/youtube/start?account_id=${encodeURIComponent(activeAccountId)}`;
+    $('connectDrive').textContent = 'Authorize YouTube ↗';
+  } else {
+    $('driveText').textContent = 'Drive not connected · connect Google Drive first';
+    $('connectDrive').href = `/auth/google/drive/start?account_id=${encodeURIComponent(activeAccountId)}`;
+    $('connectDrive').textContent = 'Connect Drive ↗';
+  }
+  await refreshJobs();
+  if (!polling) polling = setInterval(refreshJobs, 2500);
 }
 $('loginForm').addEventListener('submit', async e => { e.preventDefault(); $('loginError').textContent = ''; try { await api('/api/login', { method:'POST', body:JSON.stringify({password:$('password').value}) }); $('loginPanel').classList.add('hidden'); $('appPanel').classList.remove('hidden'); await init(); } catch(err) { $('loginError').textContent = err.message; } });
 $('downloadForm').addEventListener('submit', async e => { e.preventDefault(); const button = e.submitter; button.disabled = true; button.textContent = 'Starting…'; try { await api('/api/downloads', {method:'POST', body:JSON.stringify({account_id:activeAccountId,url:$('url').value.trim(),title:$('youtubeTitle').value.trim()||null,description:$('youtubeDescription').value||null,tags:$('youtubeTags').value||null,privacy_status:$('youtubeVisibility').value,publish_mode:$('publishMode').value})}); $('url').value = ''; $('youtubeTitle').value=''; $('youtubeDescription').value=''; $('youtubeTags').value=''; showNotice($('publishMode').value === 'review' ? 'Queued. ClipVault will store the video in Drive and pause for your approval.' : 'Queued. ClipVault will store the video in Drive, then queue it for the next available 3-hour YouTube publishing slot. You can close this page.'); await refreshJobs(); if (!polling) polling = setInterval(refreshJobs, 2500); } catch(err) { showNotice(err.message, true); } finally { button.disabled = false; button.innerHTML = 'Queue transfer <span>↗</span>';  } });
@@ -86,5 +107,4 @@ document.querySelectorAll('.mode-choice').forEach(button => button.addEventListe
 $('jobs').addEventListener('click', async e => { if (e.target.closest('.show-older')) { jobLimit = Math.min(5000, jobLimit + 100); await refreshJobs(); return; } const analytics = e.target.closest('.analytics-refresh'); if (analytics) { analytics.disabled = true; analytics.textContent = 'Refreshing…'; try { await api(`/api/downloads/${encodeURIComponent(analytics.dataset.jobId)}/analytics/refresh`, {method:'POST'}); showNotice('YouTube analytics refreshed.'); await refreshJobs(); } catch(err) { showNotice(err.message, true); analytics.disabled = false; analytics.textContent = 'Refresh analytics'; } return; } const approve = e.target.closest('.approve-job'); if (approve) { approve.disabled = true; try { await api(`/api/downloads/${encodeURIComponent(approve.dataset.jobId)}/approve`, {method:'POST'}); showNotice('Approved. The video is approved and waiting for its next 3-hour YouTube publishing slot.'); await refreshJobs(); if (!polling) polling = setInterval(refreshJobs, 2500); } catch(err) { showNotice(err.message, true); approve.disabled = false; } return; } const button = e.target.closest('.retry-job'); if (!button) return; if (button.dataset.unconfirmed === '1' && !confirm('Is this video missing from YouTube Studio? Uploading again can create a duplicate.')) return; button.disabled = true; try { await api(`/api/downloads/${encodeURIComponent(button.dataset.jobId)}/retry`, {method:'POST'}); showNotice('Transfer requeued. ClipVault will retry it in the background.'); await refreshJobs(); if (!polling) polling = setInterval(refreshJobs, 2500); } catch(err) { showNotice(err.message, true); button.disabled = false; } });
 init().catch(err => showNotice(err.message, true));
 
-$('accountSelect').addEventListener('change', async e => { activeAccountId=e.target.value; localStorage.setItem('clipvault.account_id',activeAccountId); if (polling) clearInterval(polling); polling=null; await init(); if (!polling) polling=setInterval(refreshJobs,2500); });
-$('addAccount').addEventListener('click', async () => { const email=$('accountEmail').value.trim(); if (!email) return; try { const account=await api('/api/accounts',{method:'POST',body:JSON.stringify({email})}); $('accountEmail').value=''; activeAccountId=account.id; localStorage.setItem('clipvault.account_id',activeAccountId); await init(); showNotice(`Account ${account.email} ready. Connect its Google Drive, then its YouTube account.`); if (!polling) polling=setInterval(refreshJobs,2500); } catch(err) { showNotice(err.message,true); } });
+$('logout').addEventListener('click', async () => { try { await api('/api/logout', {method:'POST'}); } finally { localStorage.removeItem('clipvault.account_id'); location.href = '/'; } });

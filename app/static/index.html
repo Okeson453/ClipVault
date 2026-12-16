@@ -11,7 +11,10 @@
     <section class="hero"><div class="eyebrow">CLOUD VIDEO TRANSFER</div><h1>Save videos to Drive.<br><em>Publish to YouTube.</em></h1><p>Paste a public TikTok link. ClipVault processes the transfer in the background and stores the watermarked video in Google Drive, then publishes it publicly to your YouTube channel. You can close this page after submission.</p></section>
     <section id="loginPanel" class="panel hidden"><h2>Unlock workspace</h2><p>Enter the application password.</p><form id="loginForm"><input id="password" type="password" placeholder="Application password" required><button class="primary" type="submit">Continue</button></form><div id="loginError" class="error"></div></section>
     <section id="appPanel" class="panel hidden">
-      <div class="section-head"><div><div class="eyebrow">ACCOUNT</div><h2>Personal accounts</h2></div></div><div class="account-row"><select id="accountSelect" aria-label="Select account"></select><input id="accountEmail" type="email" placeholder="Add account email"><button id="addAccount" class="ghost" type="button">Add account</button></div><div class="section-head"><div><div class="eyebrow">NEW TRANSFER</div><h2>Video URL</h2></div><span class="step">01 / 03</span></div>
+      <div class="section-head identity-head"><div><div class="eyebrow">PERSONAL ACCOUNT</div><h2 id="accountIdentity">Connect Google to start</h2></div><button id="logout" class="ghost" type="button">Sign out / switch person</button></div>
+      <div id="identitySetup" class="identity-setup hidden"><p>Connect your Google account to establish your private ClipVault workspace. Your verified Google email determines which credentials, settings, and jobs you can access.</p><a id="connectIdentity" class="connect" href="/auth/google/drive/start">Connect Google account ↗</a></div>
+      <div id="workspace" class="hidden">
+      <div class="section-head"><div><div class="eyebrow">NEW TRANSFER</div><h2>Video URL</h2></div><span class="step">01 / 03</span></div>
       <form id="downloadForm"><label for="url">TikTok video link</label><div class="url-row"><input id="url" type="url" placeholder="https://www.tiktok.com/@creator/video/..." required><button class="primary" type="submit">Store + Publish <span>↗</span></button></div><small>Public TikTok links only. Private or restricted videos are not supported.</small>
         <details class="metadata-options" open><summary>YouTube metadata & visibility</summary>
           <label for="youtubeTitle">Custom title (optional)</label><input id="youtubeTitle" maxlength="100" placeholder="Generated from source title if blank">
@@ -30,6 +33,7 @@
       </section>
       <div class="section-head history-head"><div><div class="eyebrow">VIDEO PERFORMANCE</div><h2>Queue & analytics</h2></div><button id="refresh" class="ghost" type="button">↻ Refresh</button></div>
       <div id="jobs" class="jobs"><div class="empty">Your transfers will appear here.</div></div>
+      </div>
     </section>
     <footer><span>ClipVault · Self-hosted</span><span>Drive storage is verified before public YouTube publishing.</span></footer>
   </main>

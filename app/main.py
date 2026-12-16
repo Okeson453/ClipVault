@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 from starlette.middleware.sessions import SessionMiddleware
 from .config import APP_NAME, APP_PASSWORD, SESSION_SECRET, JOB_RETENTION_DAYS, PUBLIC_BASE_URL, DOWNLOAD_DIR, CLIENT_IP_HEADER
-from .database import init_db, create_job, get_job, list_jobs, prune_old_jobs, retry_job, approve_publish, cleanup_orphaned_workdirs, publish_slot_status, update_job, job_totals, create_or_get_account, get_account, list_accounts, update_account, set_account_settings, get_account_settings
+from .database import init_db, create_job, get_job, list_jobs, prune_old_jobs, retry_job, approve_publish, cleanup_orphaned_workdirs, publish_slot_status, update_job, job_totals, create_or_get_account, get_account, update_account, set_account_settings, get_account_settings
 from .validation import validate_tiktok_url, client_ip
 from . import drive
 from .worker import run_worker
@@ -41,7 +41,7 @@ async def lifespan(app: FastAPI):
             app.state.worker_task.cancel()
             await asyncio.gather(app.state.worker_task, return_exceptions=True)
 
-app = FastAPI(title=APP_NAME, version="2.5.8", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="2.5.9", lifespan=lifespan)
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site="lax", https_only=PUBLIC_BASE_URL.startswith("https://"), max_age=60 * 60 * 24 * 7)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -53,7 +53,7 @@ class DownloadRequest(BaseModel):
     tags: str | None = None
     privacy_status: str = "public"
     publish_mode: str = "immediate"
-    account_id: str = "legacy"
+    account_id: str | None = None
 
     @field_validator("url")
     @classmethod
@@ -99,63 +99,101 @@ class SettingsRequest(BaseModel):
     settings: dict
 
 def require_login(request: Request):
-    # Preserve the existing single shared app password; it is not per-account identity.
     if APP_PASSWORD and not request.session.get("authenticated"):
         raise HTTPException(status_code=401, detail="Login required.")
 
-def require_account(account_id: str):
-    account = get_account(account_id)
-    if not account:
+
+def require_account(request: Request, requested_id: str | None = None):
+    """Resolve the account bound to this signed browser session; never trust a client-selected owner."""
+    require_login(request)
+    owner_id = request.session.get("clipvault_account_id")
+    if not owner_id:
+        raise HTTPException(status_code=428, detail="Connect your Google account to establish your personal ClipVault workspace.")
+    if requested_id and requested_id != owner_id:
+        # 404 avoids confirming another person's account identifier.
         raise HTTPException(status_code=404, detail="Account not found.")
+    account = get_account(owner_id)
+    if not account:
+        request.session.pop("clipvault_account_id", None)
+        request.session.pop("clipvault_google_email", None)
+        raise HTTPException(status_code=428, detail="Reconnect your Google account to establish your personal workspace.")
     if account["status"] != "active":
         raise HTTPException(status_code=409, detail="This account is disabled.")
     return account
+
+
+def account_publish_slot(account_id: str | None = None):
+    slot = publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)
+    # The upload cadence is shared globally, but pending-job counts are private.
+    slot["pending_count"] = job_totals(account_id)["pending"] if account_id else 0
+    return slot
 
 @app.get("/")
 def index():
     return FileResponse(STATIC_DIR / "index.html")
 
 @app.get("/api/config")
-def api_config(request: Request, account_id: str = Query("legacy")):
-    account = require_account(account_id)
+def api_config(request: Request, account_id: str | None = Query(None)):
     authenticated = (not APP_PASSWORD) or bool(request.session.get("authenticated"))
+    base = {"auth_required": bool(APP_PASSWORD), "authenticated": authenticated,
+            "metadata_ai_configured": bool(DEEPSEEK_API_KEY), "metadata_model": DEEPSEEK_MODEL,
+            "youtube_chunk_size_mb": YOUTUBE_CHUNK_SIZE_MB,
+            "publish_interval_hours": YOUTUBE_PUBLISH_INTERVAL_SECONDS // 3600}
     if not authenticated:
         return {"auth_required": True, "authenticated": False}
-    drive_info = drive.drive_status(account_id)
-    return {"auth_required": bool(APP_PASSWORD), "authenticated": True, "account": account, "drive": drive_info, "metadata_ai_configured": bool(DEEPSEEK_API_KEY), "metadata_model": DEEPSEEK_MODEL, "youtube_chunk_size_mb": YOUTUBE_CHUNK_SIZE_MB, "publish_interval_hours": YOUTUBE_PUBLISH_INTERVAL_SECONDS // 3600, "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
+    owner_id = request.session.get("clipvault_account_id")
+    if not owner_id:
+        # Do not read/display the legacy global integration or another user's account
+        # before this session has established a verified Google identity.
+        return {**base, "identity_required": True, "account": None,
+                "drive": {"configured": drive.oauth_configured(), "connected": False,
+                         "folder_configured": False, "youtube_upload_scope": False,
+                         "youtube_analytics_scope": False},
+                "publish_slot": account_publish_slot()}
+    account = require_account(request, owner_id)
+    return {**base, "identity_required": False, "account": account,
+            "drive": drive.drive_status(owner_id),
+            "publish_slot": account_publish_slot(owner_id)}
+
 
 @app.get("/api/accounts")
 def api_accounts(request: Request):
     require_login(request)
-    return {"accounts": list_accounts()}
+    owner_id = request.session.get("clipvault_account_id")
+    if not owner_id:
+        return {"accounts": []}
+    return {"accounts": [require_account(request, owner_id)]}
 
-@app.post("/api/accounts", status_code=201)
-def api_create_account(body: AccountRequest, request: Request):
+
+@app.post("/api/accounts", status_code=403)
+def api_create_account(request: Request):
     require_login(request)
-    try:
-        return create_or_get_account(body.email)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    raise HTTPException(status_code=403, detail="ClipVault accounts are created automatically from the verified Google email.")
+
 
 @app.patch("/api/accounts/{account_id}")
 def api_update_account(account_id: str, request: Request, body: AccountRequest | None = None, status: str | None = Query(None)):
-    require_login(request)
+    account = require_account(request, account_id)
+    if body and body.email.strip().lower() != account["email"].lower():
+        raise HTTPException(status_code=409, detail="The account email is its verified Google identity and cannot be edited here.")
     try:
-        result = update_account(account_id, email=body.email if body else None, status=status)
+        result = update_account(account_id, status=status)
         if not result:
             raise HTTPException(status_code=404, detail="Account not found.")
         return result
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+
 @app.get("/api/accounts/{account_id}/settings")
 def api_get_settings(account_id: str, request: Request):
-    require_login(request); require_account(account_id)
+    require_account(request, account_id)
     return {"settings": get_account_settings(account_id)}
+
 
 @app.put("/api/accounts/{account_id}/settings")
 def api_put_settings(account_id: str, body: SettingsRequest, request: Request):
-    require_login(request); require_account(account_id)
+    require_account(request, account_id)
     return {"settings": set_account_settings(account_id, body.settings)["settings"]}
 
 @app.post("/api/login")
@@ -184,13 +222,13 @@ def logout(request: Request):
 
 @app.post("/api/downloads", status_code=202)
 def create_download(body: DownloadRequest, request: Request):
-    require_login(request)
-    require_account(body.account_id)
+    account = require_account(request, body.account_id)
+    account_id = account["id"]
     try:
-        credentials = drive.load_youtube_credentials(body.account_id)
+        credentials = drive.load_youtube_credentials(account_id)
         if not credentials:
             raise HTTPException(status_code=409, detail="Authorize YouTube upload and Analytics access before starting a transfer.")
-        if not drive.load_credentials(body.account_id):
+        if not drive.load_credentials(account_id):
             raise HTTPException(status_code=409, detail="Connect Google Drive before starting a transfer.")
         if not credentials.has_scopes(["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]):
             raise HTTPException(status_code=409, detail="Authorize YouTube upload and Analytics in the separate YouTube connection flow before starting a transfer.")
@@ -199,18 +237,18 @@ def create_download(body: DownloadRequest, request: Request):
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     job_id = str(uuid.uuid4())
-    create_job(job_id, body.url, body.title, body.description, body.tags, body.privacy_status, body.publish_mode, account_id=body.account_id)
+    create_job(job_id, body.url, body.title, body.description, body.tags, body.privacy_status, body.publish_mode, account_id=account_id)
     return {"id": job_id, "status": "queued"}
 
 @app.get("/api/downloads")
-def downloads(request: Request, account_id: str = Query("legacy"), limit: int = Query(100, ge=1, le=5000)):
-    require_login(request); require_account(account_id)
-    return {"jobs": list_jobs(limit, account_id=account_id), "totals": job_totals(account_id), "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
+def downloads(request: Request, account_id: str | None = Query(None), limit: int = Query(100, ge=1, le=5000)):
+    account_id = require_account(request, account_id)["id"]
+    return {"jobs": list_jobs(limit, account_id=account_id), "totals": job_totals(account_id), "publish_slot": account_publish_slot(account_id)}
 
 
 @app.post("/api/downloads/{job_id}/analytics/refresh")
-def refresh_analytics(job_id: str, request: Request, account_id: str = Query("legacy")):
-    require_login(request); require_account(account_id)
+def refresh_analytics(job_id: str, request: Request, account_id: str | None = Query(None)):
+    account_id = require_account(request, account_id)["id"]
     job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -227,16 +265,16 @@ def refresh_analytics(job_id: str, request: Request, account_id: str = Query("le
         raise HTTPException(status_code=502, detail=f"Could not refresh YouTube analytics: {exc}") from exc
 
 @app.get("/api/downloads/{job_id}")
-def download_status(job_id: str, request: Request, account_id: str = Query("legacy")):
-    require_login(request); require_account(account_id)
+def download_status(job_id: str, request: Request, account_id: str | None = Query(None)):
+    account_id = require_account(request, account_id)["id"]
     job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     return job
 
 @app.post("/api/downloads/{job_id}/retry", status_code=202)
-def retry_download(job_id: str, request: Request, account_id: str = Query("legacy")):
-    require_login(request); require_account(account_id)
+def retry_download(job_id: str, request: Request, account_id: str | None = Query(None)):
+    account_id = require_account(request, account_id)["id"]
     job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -247,8 +285,8 @@ def retry_download(job_id: str, request: Request, account_id: str = Query("legac
     return {"id": job_id, "status": "queued"}
 
 @app.post("/api/downloads/{job_id}/approve", status_code=202)
-def approve_download(job_id: str, request: Request, account_id: str = Query("legacy")):
-    require_login(request); require_account(account_id)
+def approve_download(job_id: str, request: Request, account_id: str | None = Query(None)):
+    account_id = require_account(request, account_id)["id"]
     job = get_job(job_id, account_id=account_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -261,15 +299,27 @@ def approve_download(job_id: str, request: Request, account_id: str = Query("leg
 
 @app.get("/auth/google/start")
 @app.get("/auth/google/drive/start")
-def google_start(request: Request, account_id: str = Query("legacy")):
-    require_login(request); require_account(account_id)
-    return _google_start(request, "drive", account_id)
+def google_start(request: Request, account_id: str | None = Query(None)):
+    require_login(request)
+    owner_id = request.session.get("clipvault_account_id")
+    if owner_id:
+        require_account(request, account_id)
+        account_id = owner_id
+    elif account_id not in (None, "legacy"):
+        raise HTTPException(status_code=404, detail="Account not found.")
+    return _google_start(request, "drive", account_id or "legacy")
 
 
 @app.get("/auth/google/youtube/start")
-def google_youtube_start(request: Request, account_id: str = Query("legacy")):
-    require_login(request); require_account(account_id)
-    return _google_start(request, "youtube", account_id)
+def google_youtube_start(request: Request, account_id: str | None = Query(None)):
+    require_login(request)
+    owner_id = request.session.get("clipvault_account_id")
+    if owner_id:
+        require_account(request, account_id)
+        account_id = owner_id
+    elif account_id not in (None, "legacy"):
+        raise HTTPException(status_code=404, detail="Account not found.")
+    return _google_start(request, "youtube", account_id or "legacy")
 
 
 def _google_start(request: Request, service: str, account_id: str):
@@ -305,6 +355,8 @@ def google_callback(request: Request, state: str | None = None, code: str | None
         google_email = drive.get_google_identity_email(flow.credentials)
         linked_account = create_or_get_account(google_email)
         account_id = linked_account["id"]
+        request.session["clipvault_account_id"] = account_id
+        request.session["clipvault_google_email"] = google_email
         drive.save_credentials(flow.credentials, service=expected_service, account_id=account_id, google_email=google_email)
         connection = drive.drive_status(account_id)
         if connection.get("connected") and connection.get("youtube_upload_scope") and connection.get("youtube_analytics_scope"):

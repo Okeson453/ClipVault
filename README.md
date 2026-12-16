@@ -1,4 +1,4 @@
-# ClipVault V2.5.8
+# ClipVault V2.5.9
 
 ClipVault accepts a public TikTok video URL, downloads the best stream yt-dlp can access, merges separate audio/video streams with FFmpeg when required, applies the OKESON tiled watermark, stores the result in Google Drive, verifies the stored file, then publishes it publicly to the connected YouTube channel. The browser does not download the video; all media processing happens on the server.
 
@@ -6,9 +6,11 @@ Use this only for videos you own or are authorized to download. ClipVault does n
 
 ## Multi-account data isolation
 
-ClipVault supports multiple email-labelled accounts in one personal workspace. Connecting Google automatically creates or selects the ClipVault account matching the verified Google email; the dashboard then switches to that account. Each account has separate job history, Drive OAuth credentials, YouTube OAuth credentials, settings, and Drive destination metadata. There is no separate account login or registration. The existing shared `APP_PASSWORD` protects the whole app (required in production); it is not an individual identity. The verified Google email that completes OAuth determines which ClipVault account is created or selected; use the same Google email for Drive and YouTube so both connections are on the same ClipVault account.
+Each browser session is bound to exactly one ClipVault account, selected by the verified Google email returned through OAuth. The shared `APP_PASSWORD` remains the app-wide gate (required in production), but it does not identify or choose an account. After entering that password, each person connects their own Google account; ClipVault then shows only that person’s credentials, settings, and jobs. Account IDs supplied by the browser are checked against the signed session, and account listing/creation cannot be used to switch into another person’s workspace. Use the same Google email for Drive and YouTube so both service credentials attach to the same ClipVault account. On a shared device, use **Sign out / switch person** before another person signs in and connects their Google account.
 
-SQLite migrations create a one-time `jobs.sqlite3.pre-multi-account.bak` backup before schema changes and move existing jobs into `legacy@clipvault.local` (account ID `legacy`). Existing encrypted token files are imported into the legacy account when first used. OAuth token rows are encrypted using a key derived from `SESSION_SECRET`; preserve that secret across restarts and deployments. To roll back, stop the app and call `app.database.rollback_migration()` before restoring/starting the old code; this restores the pre-migration database backup, so later account changes will not be retained.
+There is no separate ClipVault username or per-person app password. Google OAuth is the per-person identity step; a session that has only passed the shared app password cannot view account data until it connects Google. Google OAuth can create or select an account automatically. Changing the active Google identity requires completing OAuth again, which changes the session’s account binding.
+
+SQLite migrations create a one-time `jobs.sqlite3.pre-multi-account.bak` backup before schema changes and move existing jobs into `legacy@clipvault.local` (account ID `legacy`). Existing encrypted token files are imported into the legacy account when first used. Because legacy data predates verified per-person ownership, it is intentionally not shown to any Google identity automatically; an administrator must assign/migrate it to the rightful account before users can access it. OAuth token rows are encrypted using a key derived from `SESSION_SECRET`; preserve that secret across restarts and deployments. To roll back, stop the app and call `app.database.rollback_migration()` before restoring/starting the old code; this restores the pre-migration database backup, so later account changes will not be retained.
 
 The current publishing cadence remains a shared three-hour scheduler across accounts; account credentials, folders, and job history remain separate.
 
@@ -40,7 +42,7 @@ The current publishing cadence remains a shared three-hour scheduler across acco
 - Remote upload size is verified against the local file before the job is marked complete.
 - OAuth tokens are encrypted at rest using a key derived from `SESSION_SECRET`; a legacy V2 plaintext token is migrated once to encrypted storage. If Google refresh returns `invalid_grant` or a revoked-token error, the dashboard remains accessible and shows Reconnect instead of returning a configuration 500.
 - Startup cleanup removes orphaned job directories without deleting queued jobs.
-- OAuth state protection and encrypted token storage require a strong session secret. Production also requires the existing shared application password; it is not a per-account login.
+- OAuth state protection and encrypted token storage require a strong session secret. Production also requires the existing shared application password; it remains a common access gate rather than a per-person identity. Each person must additionally connect a Google account before viewing or changing account data.
 - Railway native Python deployment is the default. Docker and Docker Compose remain supported alternatives.
 
 ## Architecture and operating constraints
@@ -127,7 +129,7 @@ No local Docker installation is required.
 5. Upload the Google OAuth client JSON to the mounted Volume as `/app/data/client_secret.json`. Do not paste its contents into source code or commit it to GitHub.
 6. In Google Cloud Console, add `https://YOUR-RAILWAY-DOMAIN/auth/google/callback` to the OAuth client's authorized redirect URIs. Ensure it exactly matches `PUBLIC_BASE_URL` plus `/auth/google/callback`.
 7. Deploy. Verify `https://YOUR-RAILWAY-DOMAIN/health` returns `status: ok`, `worker: running`, and `database: ok`.
-8. Open the app and sign in with the shared `APP_PASSWORD`. Connect Google Drive; OAuth automatically creates/selects the ClipVault account for the verified Google email. Then separately authorize YouTube on the same Google identity. Submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
+8. Each person opens the app, enters the shared `APP_PASSWORD`, and connects Google Drive using their own Google identity. OAuth automatically selects their private ClipVault account. Then separately authorize YouTube using that same Google identity. Submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
 
 **Railway scaling:** keep one replica and one Uvicorn worker. Do not use `--workers 2`, multiple replicas, or a second worker service with this SQLite queue. Enable Railway restart-on-failure (already configured in `railway.json`). Monitor Volume usage; video temp files need room for the largest concurrent transfer. V2.4 processes one transfer at a time to avoid concurrent SQLite/volume pressure.
 
@@ -195,10 +197,10 @@ The Compose file persists `/app/data` to `./data`, restarts the service unless s
 ## Health and API
 
 - `GET /health` and `GET /api/health` — worker/database health.
-- `GET /api/config?account_id=...` — selected-account connection state.
-- `GET/POST /api/accounts` — list accounts or create/retrieve an email-labelled account.
-- `/api/accounts/{account_id}/settings` — read/update that account’s JSON settings.
-- Account-scoped job and OAuth routes accept `account_id`; the dashboard sends the selected account automatically.
+- `GET /api/config` — only the signed-in session’s account state; before Google identity is connected it returns an identity-setup state.
+- `GET /api/accounts` — returns the session’s account only (or an empty list before identity is established); account creation is automatic during verified Google OAuth.
+- `/api/accounts/{account_id}/settings` — read/update settings only when the path account matches the signed-in session.
+- Job and OAuth routes are scoped to the session-bound account; a forged account ID is rejected and cannot switch data ownership.
 - `GET /auth/google/start` — begin Google OAuth.
 - `GET /auth/google/callback` — OAuth callback.
 - `POST /api/downloads` — queue `{"url":"https://www.tiktok.com/@creator/video/..."}`.
