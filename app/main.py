@@ -41,7 +41,7 @@ async def lifespan(app: FastAPI):
             app.state.worker_task.cancel()
             await asyncio.gather(app.state.worker_task, return_exceptions=True)
 
-app = FastAPI(title=APP_NAME, version="2.5.7", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="2.5.8", lifespan=lifespan)
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET, same_site="lax", https_only=PUBLIC_BASE_URL.startswith("https://"), max_age=60 * 60 * 24 * 7)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -99,8 +99,9 @@ class SettingsRequest(BaseModel):
     settings: dict
 
 def require_login(request: Request):
-    # This is a personal-use deployment. Account selection is not authentication.
-    return None
+    # Preserve the existing single shared app password; it is not per-account identity.
+    if APP_PASSWORD and not request.session.get("authenticated"):
+        raise HTTPException(status_code=401, detail="Login required.")
 
 def require_account(account_id: str):
     account = get_account(account_id)
@@ -117,23 +118,28 @@ def index():
 @app.get("/api/config")
 def api_config(request: Request, account_id: str = Query("legacy")):
     account = require_account(account_id)
-    authenticated = True
+    authenticated = (not APP_PASSWORD) or bool(request.session.get("authenticated"))
+    if not authenticated:
+        return {"auth_required": True, "authenticated": False}
     drive_info = drive.drive_status(account_id)
-    return {"auth_required": False, "authenticated": True, "account": account, "drive": drive_info, "metadata_ai_configured": bool(DEEPSEEK_API_KEY), "metadata_model": DEEPSEEK_MODEL, "youtube_chunk_size_mb": YOUTUBE_CHUNK_SIZE_MB, "publish_interval_hours": YOUTUBE_PUBLISH_INTERVAL_SECONDS // 3600, "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
+    return {"auth_required": bool(APP_PASSWORD), "authenticated": True, "account": account, "drive": drive_info, "metadata_ai_configured": bool(DEEPSEEK_API_KEY), "metadata_model": DEEPSEEK_MODEL, "youtube_chunk_size_mb": YOUTUBE_CHUNK_SIZE_MB, "publish_interval_hours": YOUTUBE_PUBLISH_INTERVAL_SECONDS // 3600, "publish_slot": publish_slot_status(YOUTUBE_PUBLISH_INTERVAL_SECONDS)}
 
 @app.get("/api/accounts")
-def api_accounts():
+def api_accounts(request: Request):
+    require_login(request)
     return {"accounts": list_accounts()}
 
 @app.post("/api/accounts", status_code=201)
-def api_create_account(body: AccountRequest):
+def api_create_account(body: AccountRequest, request: Request):
+    require_login(request)
     try:
         return create_or_get_account(body.email)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 @app.patch("/api/accounts/{account_id}")
-def api_update_account(account_id: str, body: AccountRequest | None = None, status: str | None = Query(None)):
+def api_update_account(account_id: str, request: Request, body: AccountRequest | None = None, status: str | None = Query(None)):
+    require_login(request)
     try:
         result = update_account(account_id, email=body.email if body else None, status=status)
         if not result:
@@ -143,13 +149,13 @@ def api_update_account(account_id: str, body: AccountRequest | None = None, stat
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 @app.get("/api/accounts/{account_id}/settings")
-def api_get_settings(account_id: str):
-    require_account(account_id)
+def api_get_settings(account_id: str, request: Request):
+    require_login(request); require_account(account_id)
     return {"settings": get_account_settings(account_id)}
 
 @app.put("/api/accounts/{account_id}/settings")
-def api_put_settings(account_id: str, body: SettingsRequest):
-    require_account(account_id)
+def api_put_settings(account_id: str, body: SettingsRequest, request: Request):
+    require_login(request); require_account(account_id)
     return {"settings": set_account_settings(account_id, body.settings)["settings"]}
 
 @app.post("/api/login")
@@ -294,8 +300,12 @@ def google_callback(request: Request, state: str | None = None, code: str | None
         if not code:
             raise ValueError("Google did not return an authorization code.")
         flow.fetch_token(code=code)
-        require_account(account_id)
-        drive.save_credentials(flow.credentials, service=expected_service, account_id=account_id)
+        # Use the verified Google identity—not the shared app password or the
+        # manually selected dropdown—to determine the ClipVault account.
+        google_email = drive.get_google_identity_email(flow.credentials)
+        linked_account = create_or_get_account(google_email)
+        account_id = linked_account["id"]
+        drive.save_credentials(flow.credentials, service=expected_service, account_id=account_id, google_email=google_email)
         connection = drive.drive_status(account_id)
         if connection.get("connected") and connection.get("youtube_upload_scope") and connection.get("youtube_analytics_scope"):
             from .database import clear_publish_pause

@@ -1,4 +1,4 @@
-# ClipVault V2.5.7
+# ClipVault V2.5.8
 
 ClipVault accepts a public TikTok video URL, downloads the best stream yt-dlp can access, merges separate audio/video streams with FFmpeg when required, applies the OKESON tiled watermark, stores the result in Google Drive, verifies the stored file, then publishes it publicly to the connected YouTube channel. The browser does not download the video; all media processing happens on the server.
 
@@ -6,7 +6,7 @@ Use this only for videos you own or are authorized to download. ClipVault does n
 
 ## Multi-account data isolation
 
-ClipVault supports multiple email-labelled accounts in one personal workspace. Create or select an account in the dashboard; each account has separate job history, Drive OAuth credentials, YouTube OAuth credentials, settings, and Drive destination metadata. This is an account-management feature, not a user login system: there is no app-password gate or user registration/authentication. Do not expose an unauthenticated personal-use deployment to the public internet.
+ClipVault supports multiple email-labelled accounts in one personal workspace. Connecting Google automatically creates or selects the ClipVault account matching the verified Google email; the dashboard then switches to that account. Each account has separate job history, Drive OAuth credentials, YouTube OAuth credentials, settings, and Drive destination metadata. There is no separate account login or registration. The existing shared `APP_PASSWORD` protects the whole app (required in production); it is not an individual identity. The verified Google email that completes OAuth determines which ClipVault account is created or selected; use the same Google email for Drive and YouTube so both connections are on the same ClipVault account.
 
 SQLite migrations create a one-time `jobs.sqlite3.pre-multi-account.bak` backup before schema changes and move existing jobs into `legacy@clipvault.local` (account ID `legacy`). Existing encrypted token files are imported into the legacy account when first used. OAuth token rows are encrypted using a key derived from `SESSION_SECRET`; preserve that secret across restarts and deployments. To roll back, stop the app and call `app.database.rollback_migration()` before restoring/starting the old code; this restores the pre-migration database backup, so later account changes will not be retained.
 
@@ -40,7 +40,7 @@ The current publishing cadence remains a shared three-hour scheduler across acco
 - Remote upload size is verified against the local file before the job is marked complete.
 - OAuth tokens are encrypted at rest using a key derived from `SESSION_SECRET`; a legacy V2 plaintext token is migrated once to encrypted storage. If Google refresh returns `invalid_grant` or a revoked-token error, the dashboard remains accessible and shows Reconnect instead of returning a configuration 500.
 - Startup cleanup removes orphaned job directories without deleting queued jobs.
-- OAuth state protection and encrypted token storage require a strong session secret; the personal app does not require application-password login.
+- OAuth state protection and encrypted token storage require a strong session secret. Production also requires the existing shared application password; it is not a per-account login.
 - Railway native Python deployment is the default. Docker and Docker Compose remain supported alternatives.
 
 ## Architecture and operating constraints
@@ -86,9 +86,9 @@ For multi-replica/high-throughput deployment, migrate the queue to PostgreSQL an
    - Local: `http://localhost:8000/auth/google/callback`
    - Railway: `https://YOUR-RAILWAY-DOMAIN/auth/google/callback`
 6. Download the OAuth client JSON. Store it on the server at `/app/data/client_secret.json` (Railway Volume) or `data/client_secret.json` locally. Never commit it.
-7. ClipVault requests `drive.file` in a Drive-only flow, then `youtube.upload` and `yt-analytics.readonly` in a separate YouTube-only flow. Connect Drive first, then click **Authorize YouTube**. Do not combine Drive and YouTube scopes into one Google OAuth request. Existing `google_token.enc` credentials remain the Drive token; the YouTube token is created separately.
+7. ClipVault requests `openid`/`email` to identify the verified Google account, plus `drive.file` in a Drive-only flow and `youtube.upload`/`yt-analytics.readonly` in a separate YouTube-only flow. Connect Drive first, then click **Authorize YouTube** using the same Google email. The separate Drive and YouTube permission scopes are never combined. Google OAuth automatically creates/selects the ClipVault account matching that verified email.
 
-If an earlier ClipVault V2 installation used `data/google_token.json`, V2.4 migrates it to encrypted `google_token.enc` on the first credential read. Keep the same `SESSION_SECRET` used by the previous deployment during the upgrade. If that secret was lost or changed, reconnect Google Drive.
+Existing `google_token.enc` and `youtube_token.enc` credentials are imported into the `legacy` account on first read; the original files are retained as migration source. If an earlier ClipVault V2 installation used `data/google_token.json`, V2.4 migrates it to encrypted `google_token.enc` on the first credential read. Keep the same `SESSION_SECRET` used by the previous deployment during the upgrade. If that secret was lost or changed, reconnect Google Drive.
 
 ## Recommended deployment: Railway native Python
 
@@ -103,6 +103,7 @@ No local Docker installation is required.
    |---|---|
    | `APP_ENV` | `production` |
    | `SESSION_SECRET` | Random secret, at least 32 characters |
+   | `APP_PASSWORD` | Shared app password, at least 16 characters |
    | `PUBLIC_BASE_URL` | `https://YOUR-RAILWAY-DOMAIN` |
    | `DATA_DIR` | `/app/data` |
    | `GOOGLE_CLIENT_SECRET_FILE` | `/app/data/client_secret.json` |
@@ -126,7 +127,7 @@ No local Docker installation is required.
 5. Upload the Google OAuth client JSON to the mounted Volume as `/app/data/client_secret.json`. Do not paste its contents into source code or commit it to GitHub.
 6. In Google Cloud Console, add `https://YOUR-RAILWAY-DOMAIN/auth/google/callback` to the OAuth client's authorized redirect URIs. Ensure it exactly matches `PUBLIC_BASE_URL` plus `/auth/google/callback`.
 7. Deploy. Verify `https://YOUR-RAILWAY-DOMAIN/health` returns `status: ok`, `worker: running`, and `database: ok`.
-8. Open the app, select or add an account by email, connect that account’s Google Drive, then separately authorize its YouTube upload and Analytics. Submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
+8. Open the app and sign in with the shared `APP_PASSWORD`. Connect Google Drive; OAuth automatically creates/selects the ClipVault account for the verified Google email. Then separately authorize YouTube on the same Google identity. Submit a public TikTok video URL. The worker stores the watermarked file in Drive first, then publishes it with `privacyStatus=public`.
 
 **Railway scaling:** keep one replica and one Uvicorn worker. Do not use `--workers 2`, multiple replicas, or a second worker service with this SQLite queue. Enable Railway restart-on-failure (already configured in `railway.json`). Monitor Volume usage; video temp files need room for the largest concurrent transfer. V2.4 processes one transfer at a time to avoid concurrent SQLite/volume pressure.
 

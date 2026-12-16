@@ -20,8 +20,9 @@ class GoogleReconnectRequired(RuntimeError):
     """Stored Google authorization must be renewed by the account owner."""
 
 
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
-YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]
+IDENTITY_SCOPES = ["openid", "email"]
+DRIVE_SCOPES = [*IDENTITY_SCOPES, "https://www.googleapis.com/auth/drive.file"]
+YOUTUBE_SCOPES = [*IDENTITY_SCOPES, "https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"]
 LEGACY_TOKEN_FILE = DATA_DIR / "google_token.json"
 
 
@@ -121,14 +122,14 @@ def _account_credentials(account_id: str, service: str):
             creds.refresh(Request())
         except RefreshError as exc:
             raise GoogleReconnectRequired("Google authorization expired or was revoked. Reconnect this account from ClipVault.") from exc
-        _save_account_credentials(account_id, service, creds)
+        _save_account_credentials(account_id, service, creds, google_email=google_email)
     return creds if creds.valid else None
 
 
-def _save_account_credentials(account_id: str, service: str, creds):
+def _save_account_credentials(account_id: str, service: str, creds, google_email: str | None = None):
     old = database.get_google_account(account_id, service=service) or {}
     expiry = creds.expiry.isoformat() if creds.expiry else None
-    database.save_google_account(account_id, service=service, google_email=old.get("google_email"),
+    database.save_google_account(account_id, service=service, google_email=google_email or old.get("google_email"),
         access_token=creds.token, refresh_token=creds.refresh_token, token_expiry=expiry,
         drive_folder_id=old.get("drive_folder_id"), youtube_channel_id=old.get("youtube_channel_id"))
 
@@ -141,11 +142,11 @@ def load_youtube_credentials(account_id: str = "legacy"):
     return _account_credentials(account_id, "youtube")
 
 
-def save_credentials(creds, service: str = "drive", token_file: Path | None = None, account_id: str | None = None):
+def save_credentials(creds, service: str = "drive", token_file: Path | None = None, account_id: str | None = None, google_email: str | None = None):
     if account_id:
         if service not in {"drive", "youtube"}:
             raise ValueError("Unknown Google authorization service.")
-        _save_account_credentials(account_id, service, creds)
+        _save_account_credentials(account_id, service, creds, google_email=google_email)
         return
     if token_file is None:
         if service not in {"drive", "youtube"}:
@@ -156,6 +157,18 @@ def save_credentials(creds, service: str = "drive", token_file: Path | None = No
     tmp.write_bytes(encrypted)
     os.chmod(tmp, 0o600)
     tmp.replace(token_file)
+
+
+def get_google_identity_email(creds) -> str:
+    """Return the verified Google email authorized by this OAuth consent."""
+    from google.auth.transport.requests import AuthorizedSession
+    response = AuthorizedSession(creds).get("https://openidconnect.googleapis.com/v1/userinfo", timeout=20)
+    response.raise_for_status()
+    payload = response.json()
+    email = str(payload.get("email") or "").strip().lower()
+    if not email or payload.get("email_verified") not in (True, "true", "True"):
+        raise RuntimeError("Google did not return a verified email address. Reconnect and grant email identity access.")
+    return email
 
 
 def create_oauth_flow(service: str = "drive", redirect_uri: str | None = None):

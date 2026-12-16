@@ -120,11 +120,11 @@ def test_client_ip_ignores_untrusted_headers():
     assert client_ip(headers, "10.0.0.1", "x-real-ip") == "2.2.2.2"
 
 
-def test_unset_app_env_does_not_require_application_password(tmp_path):
+def test_unset_app_env_requires_password(tmp_path):
     env = {**os.environ, "APP_ENV": "", "APP_PASSWORD": "", "SESSION_SECRET": "a-session-secret-at-least-32-characters-long", "DATA_DIR": str(tmp_path)}
     del env["APP_ENV"]
     root = Path(__file__).resolve().parent.parent
     if (root / ".env").exists():
         pytest.skip("local .env overrides the environment")
     result = subprocess.run([sys.executable, "-c", "import app.config"], cwd=root, env=env, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+    assert "APP_PASSWORD is required" in result.stderr

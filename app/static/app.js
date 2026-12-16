@@ -54,6 +54,13 @@ function fmtDuration(v) { const n = Number(v || 0); return `${Math.floor(n/60)}m
 function formatCountdown(seconds) { const h=Math.floor(seconds/3600),m=Math.floor((seconds%3600)/60),s=seconds%60; return `${h}h ${m}m ${s}s`; }
 async function refreshJobs() { try { const data = await api(`/api/downloads?limit=${jobLimit}`); totals = data.totals; publishSlot = data.publish_slot; renderJobs(data.jobs); const active = data.jobs.some(j => ['queued','processing','pending_upload','publishing'].includes(j.status)); if (!active && polling) { clearInterval(polling); polling = null; } } catch (e) { if (e.message !== 'Login required.') showNotice(e.message, true); } }
 async function init() {
+  const initialConfig = await api('/api/config');
+  if (initialConfig.auth_required && !initialConfig.authenticated) {
+    $('loginPanel').classList.remove('hidden');
+    $('appPanel').classList.add('hidden');
+    return;
+  }
+  $('loginPanel').classList.add('hidden');
   const {accounts} = await api('/api/accounts');
   const selector = $('accountSelect');
   selector.innerHTML = accounts.map(a => `<option value="${esc(a.id)}">${esc(a.email)}${a.status === 'active' ? '' : ` · ${esc(a.status)}`}</option>`).join('');

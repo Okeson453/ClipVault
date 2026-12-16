@@ -55,9 +55,9 @@ def test_drive_and_youtube_oauth_use_disjoint_scope_requests(monkeypatch, tmp_pa
 
     drive_flow = drive.create_oauth_flow(service="drive")
     youtube_flow = drive.create_oauth_flow(service="youtube")
-    assert set(drive_flow.oauth2session.scope) == {"https://www.googleapis.com/auth/drive.file"}
-    assert set(youtube_flow.oauth2session.scope) == {"https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"}
-    assert set(drive_flow.oauth2session.scope).isdisjoint(youtube_flow.oauth2session.scope)
+    assert set(drive_flow.oauth2session.scope) == {"openid", "email", "https://www.googleapis.com/auth/drive.file"}
+    assert set(youtube_flow.oauth2session.scope) == {"openid", "email", "https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/yt-analytics.readonly"}
+    assert (set(drive_flow.oauth2session.scope) - {"openid", "email"}).isdisjoint(set(youtube_flow.oauth2session.scope) - {"openid", "email"})
 
 
 def test_oauth_invalid_json_reports_unconfigured(monkeypatch, tmp_path):

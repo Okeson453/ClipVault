@@ -35,6 +35,9 @@ IS_PRODUCTION = os.getenv("APP_ENV", "production").strip().lower() != "developme
 # Header the hosting edge overwrites with the real client address (Railway: X-Real-IP).
 CLIENT_IP_HEADER = os.getenv("CLIENT_IP_HEADER", "x-real-ip" if os.getenv("RAILWAY_ENVIRONMENT_ID") else "").strip().lower()
 
+if IS_PRODUCTION and len(APP_PASSWORD) < 16:
+    raise RuntimeError("APP_PASSWORD is required in production and must be at least 16 characters.")
+
 if not SESSION_SECRET or len(SESSION_SECRET) < 32:
     if IS_PRODUCTION:
         raise RuntimeError("SESSION_SECRET is required in production and must be at least 32 characters.")
